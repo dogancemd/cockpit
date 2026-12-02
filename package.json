@@ -1,0 +1,23 @@
+{
+  "name": "wterm",
+  "version": "1.0.0",
+  "description": "",
+  "main": "server.js",
+  "scripts": {
+    "build": "vite build",
+    "start": "node server.js",
+    "dev": "vite"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "type": "commonjs",
+  "dependencies": {
+    "@wterm/dom": "^0.6.1",
+    "node-pty": "^1.1.0",
+    "ws": "^8.23.1"
+  },
+  "devDependencies": {
+    "vite": "^8.4.0"
+  }
+}

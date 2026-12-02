@@ -1,0 +1,1066 @@
+import "@wterm/dom/css";
+import "./style.css";
+import { WTerm } from "@wterm/dom";
+
+const STORAGE_LAYOUT_KEY = "wterm.tabLayout";
+const STORAGE_COLLAPSED_KEY = "wterm.tabsCollapsed";
+const STORAGE_SIDEBAR_WIDTH_KEY = "wterm.sidebarWidth";
+const STORAGE_FONT_KEY = "wterm.fontSize";
+const STORAGE_ACTIVE_SESSION_KEY = "wterm.activeSessionId";
+const DEFAULT_SIDEBAR_WIDTH = 220;
+const MIN_SIDEBAR_WIDTH = 140;
+const MAX_SIDEBAR_WIDTH = 480;
+
+const appEl = document.getElementById("app");
+const tabbarEl = document.getElementById("tabbar");
+const tabsEl = document.getElementById("tabs");
+const newTabBtn = document.getElementById("btn-new-tab");
+const sidebarResizerEl = document.getElementById("sidebar-resizer");
+const toggleTabsBtn = document.getElementById("btn-toggle-tabs");
+const activeTitleEl = document.getElementById("active-title");
+const wrapEl = document.getElementById("terminal-wrap");
+const sizeEl = document.getElementById("term-size");
+const reconnectBtn = document.getElementById("btn-reconnect");
+const fontDecBtn = document.getElementById("btn-font-dec");
+const fontIncBtn = document.getElementById("btn-font-inc");
+const settingsBtn = document.getElementById("btn-settings");
+const settingsPopover = document.getElementById("settings-popover");
+const layoutOptionBtns = Array.from(document.querySelectorAll("[data-layout-option]"));
+const contextMenuEl = document.getElementById("tab-context-menu");
+const ctxRenameBtn = document.getElementById("ctx-rename");
+const ctxResetNameBtn = document.getElementById("ctx-reset-name");
+const ctxCloseBtn = document.getElementById("ctx-close");
+const termContextMenuEl = document.getElementById("term-context-menu");
+const termCtxCopyBtn = document.getElementById("term-ctx-copy");
+const termCtxPasteBtn = document.getElementById("term-ctx-paste");
+const termCtxSelectAllBtn = document.getElementById("term-ctx-select-all");
+const toastEl = document.getElementById("toast");
+
+const isMac =
+  (navigator.userAgentData?.platform || "").toLowerCase() === "macos" ||
+  /mac|iphone|ipad|ipod/i.test(navigator.platform || navigator.userAgent || "");
+
+if (isMac) {
+  for (const el of document.querySelectorAll("[data-alt-label]")) {
+    el.textContent = "Option";
+  }
+}
+
+const tabs = [];
+let activeTab = null;
+let contextMenuTab = null;
+let termContextTab = null;
+let toastTimer = 0;
+let fontSize = 14;
+
+async function fetchSessions() {
+  const res = await fetch("/api/sessions", { cache: "no-store" });
+  if (!res.ok) throw new Error(`Failed to list sessions (${res.status})`);
+  const data = await res.json();
+  return Array.isArray(data.sessions) ? data.sessions : [];
+}
+
+async function createRemoteSession({ cols = 80, rows = 24 } = {}) {
+  const res = await fetch("/api/sessions", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ cols, rows }),
+  });
+  if (!res.ok) throw new Error(`Failed to create session (${res.status})`);
+  const data = await res.json();
+  return data.session;
+}
+
+async function updateRemoteSessionTitle(sessionId, customTitle) {
+  if (!sessionId) return;
+  try {
+    await fetch(`/api/sessions/${encodeURIComponent(sessionId)}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ customTitle }),
+    });
+  } catch {
+    // Ignore transient network errors.
+  }
+}
+
+async function deleteRemoteSession(sessionId) {
+  if (!sessionId) return;
+  try {
+    await fetch(`/api/sessions/${encodeURIComponent(sessionId)}`, {
+      method: "DELETE",
+    });
+  } catch {
+    // Ignore transient network errors.
+  }
+}
+
+function applyFontSizeToPane(paneEl) {
+  const rowHeight = Math.ceil(fontSize * 1.25);
+  paneEl.style.setProperty("--term-font-size", `${fontSize}px`);
+  paneEl.style.setProperty("--term-row-height", `${rowHeight}px`);
+}
+
+function loadSavedFontSize() {
+  try {
+    const saved = Number.parseInt(localStorage.getItem(STORAGE_FONT_KEY), 10);
+    if (Number.isFinite(saved) && saved >= 10 && saved <= 28) {
+      fontSize = saved;
+    }
+  } catch {
+    // Ignore storage errors.
+  }
+}
+
+function setTabLayout(layout, { persist = true, refit = true } = {}) {
+  const normalized = layout === "vertical" ? "vertical" : "horizontal";
+  appEl.dataset.tabLayout = normalized;
+
+  for (const btn of layoutOptionBtns) {
+    const isSelected = btn.dataset.layoutOption === normalized;
+    btn.setAttribute("aria-checked", isSelected ? "true" : "false");
+  }
+
+  if (persist) {
+    try {
+      localStorage.setItem(STORAGE_LAYOUT_KEY, normalized);
+    } catch {
+      // Ignore storage errors.
+    }
+  }
+
+  if (refit && activeTab?.term) {
+    requestAnimationFrame(() => {
+      if (!activeTab?.term) return;
+      updateTopbarForActive();
+      schedulePtyResize(activeTab, 120);
+    });
+  }
+}
+
+function setTabsCollapsed(collapsed, { persist = true, refit = true } = {}) {
+  const isCollapsed = Boolean(collapsed);
+  appEl.dataset.tabsCollapsed = isCollapsed ? "true" : "false";
+  toggleTabsBtn.setAttribute("aria-pressed", isCollapsed ? "false" : "true");
+  toggleTabsBtn.title = isCollapsed ? "Show tabs" : "Hide tabs";
+
+  if (persist) {
+    try {
+      localStorage.setItem(STORAGE_COLLAPSED_KEY, isCollapsed ? "1" : "0");
+    } catch {
+      // Ignore storage errors.
+    }
+  }
+
+  if (refit && activeTab?.term) {
+    requestAnimationFrame(() => {
+      if (!activeTab?.term) return;
+      updateTopbarForActive();
+      schedulePtyResize(activeTab, 120);
+      activeTab.term.focus();
+    });
+  }
+}
+
+let sidebarWidth = DEFAULT_SIDEBAR_WIDTH;
+
+function clampSidebarWidth(width) {
+  const maxAllowed = Math.min(MAX_SIDEBAR_WIDTH, Math.floor(window.innerWidth * 0.5));
+  return Math.max(MIN_SIDEBAR_WIDTH, Math.min(Math.max(MIN_SIDEBAR_WIDTH, maxAllowed), Math.round(width)));
+}
+
+function setSidebarWidth(width, { persist = true, refit = true } = {}) {
+  sidebarWidth = clampSidebarWidth(width);
+  appEl.style.setProperty("--sidebar-width", `${sidebarWidth}px`);
+
+  if (persist) {
+    try {
+      localStorage.setItem(STORAGE_SIDEBAR_WIDTH_KEY, String(sidebarWidth));
+    } catch {
+      // Ignore storage errors.
+    }
+  }
+
+  if (refit && activeTab?.term) {
+    requestAnimationFrame(() => {
+      if (!activeTab?.term) return;
+      updateTopbarForActive();
+      schedulePtyResize(activeTab, 120);
+    });
+  }
+}
+
+function loadSavedLayout() {
+  let saved = "horizontal";
+  let collapsed = false;
+  let savedWidth = DEFAULT_SIDEBAR_WIDTH;
+  try {
+    saved = localStorage.getItem(STORAGE_LAYOUT_KEY) || "horizontal";
+    collapsed = localStorage.getItem(STORAGE_COLLAPSED_KEY) === "1";
+    const parsedWidth = Number.parseInt(localStorage.getItem(STORAGE_SIDEBAR_WIDTH_KEY), 10);
+    if (Number.isFinite(parsedWidth)) {
+      savedWidth = parsedWidth;
+    }
+  } catch {
+    // Ignore storage errors.
+  }
+  setSidebarWidth(savedWidth, { persist: false, refit: false });
+  setTabLayout(saved, { persist: false, refit: false });
+  setTabsCollapsed(collapsed, { persist: false, refit: false });
+}
+
+function setSettingsOpen(open) {
+  settingsPopover.hidden = !open;
+  settingsBtn.setAttribute("aria-expanded", open ? "true" : "false");
+  if (!open) {
+    activeTab?.term?.focus();
+  }
+}
+
+function updateTopbarForActive() {
+  if (!activeTab) {
+    sizeEl.textContent = "--×--";
+    reconnectBtn.hidden = true;
+    activeTitleEl.textContent = "wterm";
+    document.title = "wterm";
+    return;
+  }
+
+  if (activeTab.term) {
+    sizeEl.textContent = `${activeTab.term.cols}×${activeTab.term.rows}`;
+  } else {
+    sizeEl.textContent = "--×--";
+  }
+
+  reconnectBtn.hidden = activeTab.state !== "disconnected";
+  const displayTitle = activeTab.title || "wterm";
+  activeTitleEl.textContent = displayTitle;
+  document.title = displayTitle;
+}
+
+function sendJson(tab, payload) {
+  if (tab.ws && tab.ws.readyState === WebSocket.OPEN) {
+    tab.ws.send(JSON.stringify(payload));
+  }
+}
+
+function sendPtyResize(tab) {
+  if (!tab || tab.closed || !tab.term) return;
+  const cols = tab.term.cols;
+  const rows = tab.term.rows;
+  if (cols === tab.lastSentCols && rows === tab.lastSentRows) return;
+  tab.lastSentCols = cols;
+  tab.lastSentRows = rows;
+  sendJson(tab, { type: "resize", cols, rows });
+}
+
+function schedulePtyResize(tab, delayMs = 150) {
+  if (!tab || tab.closed) return;
+  clearTimeout(tab.resizeTimer);
+  tab.resizeTimer = setTimeout(() => {
+    tab.resizeTimer = 0;
+    sendPtyResize(tab);
+  }, delayMs);
+}
+
+function setTabState(tab, state) {
+  if (tab.closed) return;
+  tab.state = state;
+  tab.dotEl.dataset.state = state;
+  if (tab === activeTab) {
+    updateTopbarForActive();
+  }
+}
+
+function renderTabTitle(tab) {
+  if (tab.closed) return;
+  tab.title = tab.customTitle || tab.shellTitle || tab.defaultTitle;
+  tab.titleEl.textContent = tab.title;
+  tab.tabEl.title = tab.title;
+  if (tab === activeTab) {
+    activeTitleEl.textContent = tab.title;
+    document.title = tab.title;
+  }
+}
+
+function setShellTitle(tab, title) {
+  if (tab.closed) return;
+  tab.shellTitle = title || "";
+  renderTabTitle(tab);
+}
+
+function showToast(message) {
+  toastEl.textContent = message;
+  toastEl.hidden = false;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => {
+    toastEl.hidden = true;
+  }, 2400);
+}
+
+async function copyText(text) {
+  if (!text) return false;
+  if (navigator.clipboard?.writeText) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {
+      // Fall through to execCommand fallback (e.g. non-HTTPS LAN origins).
+    }
+  }
+  const helper = document.createElement("textarea");
+  helper.value = text;
+  helper.setAttribute("readonly", "");
+  helper.style.position = "fixed";
+  helper.style.left = "-9999px";
+  helper.style.top = "0";
+  document.body.appendChild(helper);
+  helper.select();
+  let ok = false;
+  try {
+    ok = document.execCommand("copy");
+  } catch {
+    ok = false;
+  }
+  helper.remove();
+  return ok;
+}
+
+function getTabSelectionText(tab) {
+  if (!tab?.term) return "";
+  const termText = tab.term.getSelectionText();
+  if (termText) return termText;
+  const sel = window.getSelection();
+  return sel ? sel.toString() : "";
+}
+
+function pasteTextToTab(tab, text) {
+  if (!tab || tab.closed || !text) return;
+  const normalized = text.replace(/\r\n/g, "\r").replace(/\n/g, "\r");
+  const bracketed = Boolean(tab.term?.bridge?.bracketedPaste?.());
+  const payload = bracketed ? `\x1b[200~${normalized}\x1b[201~` : normalized;
+  tab.term?.clearSelection();
+  sendJson(tab, { type: "input", data: payload });
+}
+
+function closeContextMenu() {
+  contextMenuEl.hidden = true;
+  contextMenuTab = null;
+}
+
+function closeTermContextMenu() {
+  termContextMenuEl.hidden = true;
+  termContextTab = null;
+}
+
+function positionMenu(menuEl, clientX, clientY) {
+  menuEl.hidden = false;
+  const menuRect = menuEl.getBoundingClientRect();
+  const maxX = Math.max(8, window.innerWidth - menuRect.width - 8);
+  const maxY = Math.max(8, window.innerHeight - menuRect.height - 8);
+  menuEl.style.left = `${Math.min(clientX, maxX)}px`;
+  menuEl.style.top = `${Math.min(clientY, maxY)}px`;
+}
+
+function openContextMenu(tab, clientX, clientY) {
+  setSettingsOpen(false);
+  closeTermContextMenu();
+  contextMenuTab = tab;
+  ctxResetNameBtn.hidden = !tab.customTitle;
+  positionMenu(contextMenuEl, clientX, clientY);
+}
+
+function openTermContextMenu(tab, clientX, clientY) {
+  setSettingsOpen(false);
+  closeContextMenu();
+  termContextTab = tab;
+  const hasSelection = getTabSelectionText(tab).length > 0;
+  termCtxCopyBtn.disabled = !hasSelection;
+  positionMenu(termContextMenuEl, clientX, clientY);
+}
+
+function startRenameTab(tab) {
+  if (!tab || tab.closed) return;
+  if (tab.tabEl.querySelector(".tab-rename-input")) return;
+
+  const input = document.createElement("input");
+  input.type = "text";
+  input.className = "tab-rename-input";
+  input.value = tab.customTitle || tab.title;
+  input.setAttribute("aria-label", "Rename tab");
+
+  tab.titleEl.hidden = true;
+  tab.tabEl.insertBefore(input, tab.titleEl);
+  input.focus();
+  input.select();
+
+  let finished = false;
+  const finish = (commit) => {
+    if (finished) return;
+    finished = true;
+    const nextName = input.value.trim();
+    input.remove();
+    tab.titleEl.hidden = false;
+    if (commit && !tab.closed) {
+      tab.customTitle = nextName || null;
+      renderTabTitle(tab);
+      updateRemoteSessionTitle(tab.sessionId, tab.customTitle);
+    }
+    activeTab?.term?.focus();
+  };
+
+  input.addEventListener("click", (event) => event.stopPropagation());
+  input.addEventListener("mousedown", (event) => event.stopPropagation());
+  input.addEventListener("keydown", (event) => {
+    event.stopPropagation();
+    if (event.key === "Enter") {
+      event.preventDefault();
+      finish(true);
+    } else if (event.key === "Escape") {
+      event.preventDefault();
+      finish(false);
+    }
+  });
+  input.addEventListener("blur", () => finish(true));
+}
+
+function connectTab(tab, { resetBeforeReplay = false } = {}) {
+  if (tab.closed || !tab.term || !tab.sessionId) return;
+
+  if (tab.ws) {
+    try {
+      tab.ws.close();
+    } catch {
+      // Ignore close errors.
+    }
+    tab.ws = null;
+  }
+
+  if (resetBeforeReplay) {
+    tab.term.write("\x1bc");
+  }
+
+  setTabState(tab, "connecting");
+
+  const protocol = location.protocol === "https:" ? "wss:" : "ws:";
+  const url = `${protocol}//${location.host}/ws?id=${encodeURIComponent(tab.sessionId)}&cols=${tab.term.cols}&rows=${tab.term.rows}`;
+
+  const ws = new WebSocket(url);
+  ws.binaryType = "arraybuffer";
+  tab.ws = ws;
+
+  ws.addEventListener("open", () => {
+    if (tab.closed || tab.ws !== ws) return;
+    tab.exited = false;
+    tab.lastSentCols = tab.term.cols;
+    tab.lastSentRows = tab.term.rows;
+    setTabState(tab, "connected");
+    if (tab === activeTab) {
+      tab.term.focus();
+    }
+  });
+
+  ws.addEventListener("message", (event) => {
+    if (tab.closed || tab.ws !== ws) return;
+
+    if (event.data instanceof ArrayBuffer) {
+      tab.term.write(new Uint8Array(event.data));
+      return;
+    }
+
+    try {
+      const msg = JSON.parse(event.data);
+      if (msg.type === "exit") {
+        tab.exited = true;
+        tab.term.write(`\r\n\x1b[90m[Process exited with code ${msg.code ?? 0}]\x1b[0m\r\n`);
+      } else if (msg.type === "session" && msg.session) {
+        tab.sessionId = msg.session.id;
+        tab.defaultTitle = msg.session.defaultTitle || tab.defaultTitle;
+        if (msg.session.customTitle !== undefined) {
+          tab.customTitle = msg.session.customTitle;
+        }
+        renderTabTitle(tab);
+      }
+    } catch {
+      tab.term.write(String(event.data));
+    }
+  });
+
+  ws.addEventListener("close", (event) => {
+    if (tab.closed || tab.ws !== ws) return;
+    if (event.code === 4004) {
+      tab.exited = true;
+    }
+    setTabState(tab, "disconnected");
+  });
+
+  ws.addEventListener("error", () => {
+    if (tab.closed || tab.ws !== ws) return;
+    setTabState(tab, "disconnected");
+  });
+}
+
+function activateTab(tab) {
+  if (!tab || tab.closed || tab === activeTab) return;
+
+  if (activeTab && !activeTab.closed) {
+    activeTab.tabEl.classList.remove("active");
+    activeTab.tabEl.setAttribute("aria-selected", "false");
+    activeTab.paneEl.classList.remove("active");
+    activeTab.term?.setRenderingPaused(true);
+  }
+
+  activeTab = tab;
+  try {
+    if (tab.sessionId) {
+      localStorage.setItem(STORAGE_ACTIVE_SESSION_KEY, tab.sessionId);
+    }
+  } catch {
+    // Ignore storage errors.
+  }
+
+  tab.tabEl.classList.add("active");
+  tab.tabEl.setAttribute("aria-selected", "true");
+  tab.paneEl.classList.add("active");
+  tab.tabEl.scrollIntoView({ behavior: "smooth", block: "nearest", inline: "nearest" });
+
+  if (tab.term) {
+    tab.term.setRenderingPaused(false);
+    schedulePtyResize(tab, 50);
+    tab.term.focus();
+  }
+
+  updateTopbarForActive();
+}
+
+function closeTab(tab) {
+  if (tab.closed) return;
+  const idx = tabs.indexOf(tab);
+  if (idx === -1) return;
+
+  tab.closed = true;
+  clearTimeout(tab.resizeTimer);
+  tabs.splice(idx, 1);
+
+  if (tab.sessionId && !tab.exited) {
+    deleteRemoteSession(tab.sessionId);
+  }
+
+  if (tab.ws) {
+    try {
+      tab.ws.close();
+    } catch {
+      // Ignore close errors.
+    }
+    tab.ws = null;
+  }
+
+  if (tab.term) {
+    try {
+      tab.term.destroy();
+    } catch {
+      // Ignore destroy errors.
+    }
+    tab.term = null;
+  }
+
+  tab.tabEl.remove();
+  tab.paneEl.remove();
+
+  if (activeTab === tab) {
+    activeTab = null;
+    if (tabs.length > 0) {
+      const next = tabs[Math.min(idx, tabs.length - 1)];
+      activateTab(next);
+    } else {
+      createNewTab();
+    }
+  }
+}
+
+async function openTabForSession(sessionInfo, { activate = true } = {}) {
+  const defaultTitle = sessionInfo.defaultTitle || "Shell";
+  const customTitle = sessionInfo.customTitle || null;
+  const initialTitle = customTitle || defaultTitle;
+
+  const tabEl = document.createElement("div");
+  tabEl.className = "tab";
+  tabEl.setAttribute("role", "tab");
+  tabEl.setAttribute("aria-selected", "false");
+  tabEl.title = initialTitle;
+
+  const dotEl = document.createElement("span");
+  dotEl.className = "status-dot";
+  dotEl.dataset.state = "connecting";
+
+  const titleEl = document.createElement("span");
+  titleEl.className = "tab-title";
+  titleEl.textContent = initialTitle;
+
+  const closeEl = document.createElement("button");
+  closeEl.className = "tab-close";
+  closeEl.type = "button";
+  closeEl.title = "Close tab";
+  closeEl.setAttribute("aria-label", `Close ${initialTitle}`);
+  closeEl.textContent = "×";
+
+  tabEl.append(dotEl, titleEl, closeEl);
+  tabsEl.appendChild(tabEl);
+
+  const paneEl = document.createElement("div");
+  paneEl.className = "terminal-pane";
+  applyFontSizeToPane(paneEl);
+  wrapEl.appendChild(paneEl);
+
+  const tab = {
+    sessionId: sessionInfo.id,
+    defaultTitle,
+    shellTitle: "",
+    customTitle,
+    title: initialTitle,
+    state: "connecting",
+    exited: false,
+    lastSentCols: 0,
+    lastSentRows: 0,
+    resizeTimer: 0,
+    tabEl,
+    dotEl,
+    titleEl,
+    paneEl,
+    term: null,
+    ws: null,
+    closed: false,
+  };
+
+  tabs.push(tab);
+
+  paneEl.addEventListener("contextmenu", (event) => {
+    event.preventDefault();
+    event.stopPropagation();
+    openTermContextMenu(tab, event.clientX, event.clientY);
+  });
+
+  paneEl.addEventListener(
+    "keydown",
+    (event) => {
+      if (event.altKey || event.metaKey || !event.ctrlKey || !event.shiftKey) return;
+      const key = event.key.toLowerCase();
+
+      if (key === "c") {
+        const selected = getTabSelectionText(tab);
+        if (selected) {
+          event.preventDefault();
+          event.stopPropagation();
+          copyText(selected);
+        }
+        return;
+      }
+
+      if (key === "v") {
+        // Prevent @wterm/dom's case-sensitive key === "v" check from turning Ctrl+Shift+V into ^V.
+        event.stopPropagation();
+        if (navigator.clipboard?.readText) {
+          event.preventDefault();
+          navigator.clipboard
+            .readText()
+            .then((text) => pasteTextToTab(tab, text))
+            .catch(() => {});
+        } else {
+          tab.term?.focus();
+        }
+      }
+    },
+    true
+  );
+
+  tabEl.addEventListener("click", () => activateTab(tab));
+  tabEl.addEventListener("contextmenu", (event) => {
+    event.preventDefault();
+    event.stopPropagation();
+    openContextMenu(tab, event.clientX, event.clientY);
+  });
+  tabEl.addEventListener("auxclick", (event) => {
+    if (event.button === 1) {
+      event.preventDefault();
+      closeTab(tab);
+    }
+  });
+  closeEl.addEventListener("click", (event) => {
+    event.stopPropagation();
+    closeTab(tab);
+  });
+
+  if (activate) {
+    activateTab(tab);
+  }
+
+  const term = new WTerm(paneEl, {
+    autoResize: true,
+    scrollbackLines: 5000,
+    onData(data) {
+      sendJson(tab, { type: "input", data });
+    },
+    onBinary(bytes) {
+      if (tab.ws && tab.ws.readyState === WebSocket.OPEN) {
+        tab.ws.send(bytes);
+      }
+    },
+    onResize(cols, rows) {
+      if (tab === activeTab) {
+        sizeEl.textContent = `${cols}×${rows}`;
+        schedulePtyResize(tab, 150);
+      }
+    },
+    onTitle(title) {
+      setShellTitle(tab, title);
+    },
+    onClipboardWrite(text) {
+      copyText(text);
+    },
+  });
+
+  tab.term = term;
+
+  try {
+    await term.init();
+    if (tab.closed) {
+      term.destroy();
+      return tab;
+    }
+    term.fit();
+    if (tab !== activeTab) {
+      term.setRenderingPaused(true);
+    } else {
+      updateTopbarForActive();
+    }
+    connectTab(tab);
+  } catch (err) {
+    setTabState(tab, "disconnected");
+    console.error("Failed to initialize wterm tab:", err);
+  }
+
+  return tab;
+}
+
+async function createNewTab() {
+  try {
+    const cols = activeTab?.term?.cols || 80;
+    const rows = activeTab?.term?.rows || 24;
+    const sessionInfo = await createRemoteSession({ cols, rows });
+    await openTabForSession(sessionInfo, { activate: true });
+  } catch (err) {
+    showToast("Failed to create session");
+    console.error("Failed to create remote session:", err);
+  }
+}
+
+function setFontSize(nextSize) {
+  fontSize = Math.max(10, Math.min(28, nextSize));
+  try {
+    localStorage.setItem(STORAGE_FONT_KEY, String(fontSize));
+  } catch {
+    // Ignore storage errors.
+  }
+  for (const tab of tabs) {
+    applyFontSizeToPane(tab.paneEl);
+  }
+  // @wterm/dom's ResizeObserver on .term-size-probe automatically refits once
+  // when --term-font-size / --term-row-height change, avoiding a double resize.
+  activeTab?.term?.focus();
+}
+
+newTabBtn.addEventListener("click", () => createNewTab());
+
+toggleTabsBtn.addEventListener("click", () => {
+  const currentlyCollapsed = appEl.dataset.tabsCollapsed === "true";
+  setTabsCollapsed(!currentlyCollapsed);
+});
+
+let resizeFrame = 0;
+
+sidebarResizerEl.addEventListener("pointerdown", (event) => {
+  if (appEl.dataset.tabLayout !== "vertical") return;
+  event.preventDefault();
+  sidebarResizerEl.setPointerCapture(event.pointerId);
+  appEl.classList.add("resizing");
+});
+
+sidebarResizerEl.addEventListener("pointermove", (event) => {
+  if (!appEl.classList.contains("resizing")) return;
+  const nextWidth = clampSidebarWidth(event.clientX);
+  sidebarWidth = nextWidth;
+  appEl.style.setProperty("--sidebar-width", `${nextWidth}px`);
+
+  if (!resizeFrame) {
+    resizeFrame = requestAnimationFrame(() => {
+      resizeFrame = 0;
+      if (!activeTab?.term) return;
+      updateTopbarForActive();
+      schedulePtyResize(activeTab, 120);
+    });
+  }
+});
+
+function finishSidebarResize(event) {
+  if (!appEl.classList.contains("resizing")) return;
+  appEl.classList.remove("resizing");
+  if (sidebarResizerEl.hasPointerCapture(event.pointerId)) {
+    sidebarResizerEl.releasePointerCapture(event.pointerId);
+  }
+  setSidebarWidth(sidebarWidth, { persist: true, refit: true });
+  activeTab?.term?.focus();
+}
+
+sidebarResizerEl.addEventListener("pointerup", finishSidebarResize);
+sidebarResizerEl.addEventListener("pointercancel", finishSidebarResize);
+sidebarResizerEl.addEventListener("dblclick", (event) => {
+  event.stopPropagation();
+  setSidebarWidth(DEFAULT_SIDEBAR_WIDTH, { persist: true, refit: true });
+  activeTab?.term?.focus();
+});
+
+tabbarEl.addEventListener("dblclick", (event) => {
+  if (event.target === tabbarEl || event.target === tabsEl) {
+    createNewTab();
+  }
+});
+
+reconnectBtn.addEventListener("click", async () => {
+  if (!activeTab || !activeTab.term) return;
+  if (activeTab.exited) {
+    try {
+      const sessionInfo = await createRemoteSession({
+        cols: activeTab.term.cols,
+        rows: activeTab.term.rows,
+      });
+      activeTab.sessionId = sessionInfo.id;
+      activeTab.exited = false;
+      if (activeTab.customTitle) {
+        updateRemoteSessionTitle(activeTab.sessionId, activeTab.customTitle);
+      }
+      connectTab(activeTab, { resetBeforeReplay: false });
+    } catch {
+      showToast("Failed to reconnect session");
+    }
+    return;
+  }
+  connectTab(activeTab, { resetBeforeReplay: true });
+});
+
+fontDecBtn.addEventListener("click", () => setFontSize(fontSize - 1));
+fontIncBtn.addEventListener("click", () => setFontSize(fontSize + 1));
+
+settingsBtn.addEventListener("click", (event) => {
+  event.stopPropagation();
+  setSettingsOpen(settingsPopover.hidden);
+});
+
+for (const btn of layoutOptionBtns) {
+  btn.addEventListener("click", () => {
+    setTabsCollapsed(false, { persist: true, refit: false });
+    setTabLayout(btn.dataset.layoutOption);
+  });
+}
+
+ctxRenameBtn.addEventListener("click", () => {
+  const target = contextMenuTab;
+  closeContextMenu();
+  startRenameTab(target);
+});
+
+ctxResetNameBtn.addEventListener("click", () => {
+  const target = contextMenuTab;
+  closeContextMenu();
+  if (target && !target.closed) {
+    target.customTitle = null;
+    renderTabTitle(target);
+    updateRemoteSessionTitle(target.sessionId, null);
+  }
+  activeTab?.term?.focus();
+});
+
+ctxCloseBtn.addEventListener("click", () => {
+  const target = contextMenuTab;
+  closeContextMenu();
+  if (target) closeTab(target);
+});
+
+termCtxCopyBtn.addEventListener("click", () => {
+  const target = termContextTab;
+  closeTermContextMenu();
+  const text = getTabSelectionText(target);
+  if (text) {
+    copyText(text);
+  }
+  target?.term?.focus();
+});
+
+termCtxPasteBtn.addEventListener("click", async () => {
+  const target = termContextTab;
+  closeTermContextMenu();
+  if (!target) return;
+  if (navigator.clipboard?.readText) {
+    try {
+      const text = await navigator.clipboard.readText();
+      pasteTextToTab(target, text);
+      target.term?.focus();
+      return;
+    } catch {
+      // Clipboard read denied or unavailable.
+    }
+  }
+  target.term?.focus();
+  showToast(isMac ? "Press Cmd+V to paste" : "Press Ctrl+V or Ctrl+Shift+V to paste");
+});
+
+termCtxSelectAllBtn.addEventListener("click", () => {
+  const target = termContextTab;
+  closeTermContextMenu();
+  target?.term?.selectAll();
+});
+
+document.addEventListener("paste", (event) => {
+  if (!activeTab || activeTab.closed) return;
+  const target = event.target;
+  if (
+    target instanceof Element &&
+    (target.closest("input, textarea") || target.isContentEditable)
+  ) {
+    return;
+  }
+  const text = event.clipboardData?.getData("text");
+  if (!text) return;
+  event.preventDefault();
+  pasteTextToTab(activeTab, text);
+});
+
+document.addEventListener("click", (event) => {
+  if (!settingsPopover.hidden && !settingsPopover.contains(event.target) && event.target !== settingsBtn) {
+    setSettingsOpen(false);
+  }
+  if (!contextMenuEl.hidden && !contextMenuEl.contains(event.target)) {
+    closeContextMenu();
+  }
+  if (!termContextMenuEl.hidden && !termContextMenuEl.contains(event.target)) {
+    closeTermContextMenu();
+  }
+});
+
+document.addEventListener("contextmenu", (event) => {
+  if (!contextMenuEl.hidden && !contextMenuEl.contains(event.target)) {
+    closeContextMenu();
+  }
+  if (!termContextMenuEl.hidden && !termContextMenuEl.contains(event.target)) {
+    closeTermContextMenu();
+  }
+});
+
+function switchTabByOffset(delta) {
+  if (tabs.length < 2 || !activeTab) return;
+  const idx = tabs.indexOf(activeTab);
+  if (idx === -1) return;
+  const nextIdx = (idx + delta + tabs.length) % tabs.length;
+  activateTab(tabs[nextIdx]);
+}
+
+function switchTabByNumber(num) {
+  if (tabs.length === 0) return;
+  const target = num === 9 ? tabs[tabs.length - 1] : tabs[num - 1];
+  if (target) activateTab(target);
+}
+
+window.addEventListener(
+  "keydown",
+  (event) => {
+    if (!event.altKey || event.ctrlKey || event.metaKey) return;
+    if (event.target instanceof Element && event.target.closest(".tab-rename-input")) {
+      return;
+    }
+
+    const code = event.code;
+
+    if (code === "KeyT") {
+      event.preventDefault();
+      event.stopPropagation();
+      createNewTab();
+      return;
+    }
+
+    if (code === "KeyW") {
+      event.preventDefault();
+      event.stopPropagation();
+      if (activeTab) closeTab(activeTab);
+      return;
+    }
+
+    if (code === "BracketLeft" || code === "PageUp") {
+      event.preventDefault();
+      event.stopPropagation();
+      switchTabByOffset(-1);
+      return;
+    }
+
+    if (code === "BracketRight" || code === "PageDown") {
+      event.preventDefault();
+      event.stopPropagation();
+      switchTabByOffset(1);
+      return;
+    }
+
+    if (!event.shiftKey && code.startsWith("Digit")) {
+      const digit = Number.parseInt(code.slice(5), 10);
+      if (digit >= 1 && digit <= 9) {
+        event.preventDefault();
+        event.stopPropagation();
+        switchTabByNumber(digit);
+      }
+    }
+  },
+  true
+);
+
+document.addEventListener("keydown", (event) => {
+  if (event.key === "Escape") {
+    if (!settingsPopover.hidden) setSettingsOpen(false);
+    if (!contextMenuEl.hidden) {
+      closeContextMenu();
+      activeTab?.term?.focus();
+    }
+    if (!termContextMenuEl.hidden) {
+      closeTermContextMenu();
+      activeTab?.term?.focus();
+    }
+  }
+});
+
+async function bootstrap() {
+  loadSavedFontSize();
+  loadSavedLayout();
+
+  let savedActiveId = null;
+  try {
+    savedActiveId = localStorage.getItem(STORAGE_ACTIVE_SESSION_KEY);
+  } catch {
+    // Ignore storage errors.
+  }
+
+  try {
+    const existing = await fetchSessions();
+    if (existing.length > 0) {
+      const targetId =
+        existing.find((s) => s.id === savedActiveId)?.id || existing[0].id;
+      for (const sessionInfo of existing) {
+        await openTabForSession(sessionInfo, {
+          activate: sessionInfo.id === targetId,
+        });
+      }
+      return;
+    }
+  } catch (err) {
+    console.error("Failed to restore sessions:", err);
+  }
+
+  await createNewTab();
+}
+
+bootstrap();
