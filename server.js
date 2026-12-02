@@ -9,8 +9,31 @@ const pty = require("node-pty");
 const HOST = process.env.HOST || "0.0.0.0";
 const PORT = Number(process.env.PORT || 7681);
 const DIST_DIR = path.join(__dirname, "dist");
+const SETTINGS_FILE = process.env.WTERM_SETTINGS_FILE || path.join(__dirname, "settings.json");
 const SHELL = process.env.SHELL || (os.platform() === "win32" ? "powershell.exe" : "/bin/bash");
 const MAX_SCROLLBACK_BYTES = 256 * 1024;
+
+const VALID_THEMES = new Set(["dark", "light", "system"]);
+const VALID_COLOR_PALETTES = new Set([
+  "default",
+  "tokyo-night",
+  "dracula",
+  "catppuccin-mocha",
+  "nord",
+  "gruvbox-dark",
+  "monokai",
+  "solarized-dark",
+  "solarized-light",
+  "one-light",
+]);
+const VALID_TAB_LAYOUTS = new Set(["horizontal", "vertical"]);
+
+const DEFAULT_DISPLAY_SETTINGS = {
+  theme: "dark",
+  colorPalette: "default",
+  tabLayout: "horizontal",
+  fontSize: 14,
+};
 
 const MIME_TYPES = {
   ".html": "text/html; charset=utf-8",
@@ -33,6 +56,51 @@ function clampInt(value, min, max, fallback) {
   const n = Number.parseInt(value, 10);
   if (!Number.isFinite(n)) return fallback;
   return Math.max(min, Math.min(max, n));
+}
+
+function sanitizeDisplaySettings(raw, base = DEFAULT_DISPLAY_SETTINGS) {
+  const next = { ...base };
+  if (!raw || typeof raw !== "object") return next;
+
+  if (typeof raw.theme === "string" && VALID_THEMES.has(raw.theme)) {
+    next.theme = raw.theme;
+  }
+  if (typeof raw.colorPalette === "string" && VALID_COLOR_PALETTES.has(raw.colorPalette)) {
+    next.colorPalette = raw.colorPalette;
+  }
+  if (typeof raw.tabLayout === "string" && VALID_TAB_LAYOUTS.has(raw.tabLayout)) {
+    next.tabLayout = raw.tabLayout;
+  }
+  if (raw.fontSize !== undefined) {
+    next.fontSize = clampInt(raw.fontSize, 10, 28, next.fontSize);
+  }
+  return next;
+}
+
+function loadDisplaySettings() {
+  try {
+    const text = fs.readFileSync(SETTINGS_FILE, "utf8");
+    const parsed = JSON.parse(text);
+    return sanitizeDisplaySettings(parsed, DEFAULT_DISPLAY_SETTINGS);
+  } catch {
+    return { ...DEFAULT_DISPLAY_SETTINGS };
+  }
+}
+
+let displaySettings = loadDisplaySettings();
+
+function saveDisplaySettings(nextSettings) {
+  displaySettings = sanitizeDisplaySettings(nextSettings, displaySettings);
+  try {
+    const dir = path.dirname(SETTINGS_FILE);
+    fs.mkdirSync(dir, { recursive: true });
+    const tmpPath = `${SETTINGS_FILE}.tmp`;
+    fs.writeFileSync(tmpPath, `${JSON.stringify(displaySettings, null, 2)}\n`, "utf8");
+    fs.renameSync(tmpPath, SETTINGS_FILE);
+  } catch (err) {
+    console.error("Failed to save display settings:", err);
+  }
+  return { ...displaySettings };
 }
 
 function serializeSession(session) {
@@ -175,6 +243,18 @@ function sendJsonResponse(res, statusCode, data) {
 
 async function handleApi(req, res, url) {
   const pathname = url.pathname;
+
+  if (pathname === "/api/settings" && req.method === "GET") {
+    sendJsonResponse(res, 200, { settings: { ...displaySettings } });
+    return true;
+  }
+
+  if (pathname === "/api/settings" && (req.method === "PATCH" || req.method === "PUT")) {
+    const body = await readJsonBody(req);
+    const updated = saveDisplaySettings(body);
+    sendJsonResponse(res, 200, { settings: updated });
+    return true;
+  }
 
   if (pathname === "/api/sessions" && req.method === "GET") {
     const list = Array.from(sessions.values()).map(serializeSession);

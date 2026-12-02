@@ -88,6 +88,11 @@
                 </div>
               </div>
               <div class="settings-divider"></div>
+              <div class="settings-more-row">
+                <span class="settings-label">Advanced settings</span>
+                <button class="btn" id="btn-more-settings" type="button">More</button>
+              </div>
+              <div class="settings-divider"></div>
               <div class="settings-header">Shortcuts</div>
               <div class="shortcuts-list">
                 <div class="shortcut-row">
@@ -112,7 +117,11 @@
         </div>
       </div>
 
-      <main class="terminal-wrap" id="terminal-wrap"></main>
+      <main class="terminal-wrap" id="terminal-wrap">
+        <div class="terminal-bg-layer" id="terminal-bg-layer" aria-hidden="true" hidden>
+          <div class="terminal-bg-image" id="terminal-bg-image"></div>
+        </div>
+      </main>
     </div>
     <div class="context-menu" id="tab-context-menu" role="menu" hidden>
       <button class="context-menu-item" id="ctx-rename" type="button" role="menuitem">Rename</button>
@@ -127,6 +136,191 @@
       <button class="context-menu-item" id="term-ctx-select-all" type="button" role="menuitem">Select all</button>
     </div>
     <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
+
+    <template id="settings-page-template">
+      <div class="settings-page">
+        <div class="settings-page-inner">
+          <header class="settings-page-header">
+            <h1 class="settings-page-title">Settings</h1>
+            <p class="settings-page-subtitle">
+              Customize themes, terminal color palettes, layout, and local background image.
+            </p>
+          </header>
+
+          <section class="settings-card">
+            <div class="settings-card-head">
+              <div>
+                <h2 class="settings-card-title">Display</h2>
+                <p class="settings-card-desc">Appearance and terminal defaults stored on the server.</p>
+              </div>
+              <span class="settings-badge" title="Synced and stored on the server">Server</span>
+            </div>
+
+            <div class="settings-field-row">
+              <div class="settings-field-info">
+                <div class="settings-label">Theme</div>
+                <div class="settings-hint">Interface chrome appearance</div>
+              </div>
+              <div class="segmented segmented-3 settings-control-sm" role="radiogroup" aria-label="Theme">
+                <button class="segmented-btn" type="button" data-theme-option="dark" role="radio" aria-checked="true">
+                  Dark
+                </button>
+                <button class="segmented-btn" type="button" data-theme-option="light" role="radio" aria-checked="false">
+                  Light
+                </button>
+                <button class="segmented-btn" type="button" data-theme-option="system" role="radio" aria-checked="false">
+                  System
+                </button>
+              </div>
+            </div>
+
+            <div class="settings-card-sep"></div>
+
+            <div class="settings-field-row">
+              <div class="settings-field-info">
+                <div class="settings-label">Tab layout</div>
+                <div class="settings-hint">Place tabs along the top bar or left sidebar</div>
+              </div>
+              <div class="segmented settings-control-sm" role="radiogroup" aria-label="Tab layout">
+                <button class="segmented-btn" type="button" data-layout-option="horizontal" role="radio" aria-checked="true">
+                  Horizontal
+                </button>
+                <button class="segmented-btn" type="button" data-layout-option="vertical" role="radio" aria-checked="false">
+                  Vertical
+                </button>
+              </div>
+            </div>
+
+            <div class="settings-card-sep"></div>
+
+            <div class="settings-field-row">
+              <div class="settings-field-info">
+                <div class="settings-label">Font size</div>
+                <div class="settings-hint">Terminal text size in pixels (10–28px)</div>
+              </div>
+              <div class="font-stepper">
+                <button class="btn" type="button" data-settings-font-dec aria-label="Decrease font size">A-</button>
+                <span class="font-stepper-val" data-settings-font-val>14px</span>
+                <button class="btn" type="button" data-settings-font-inc aria-label="Increase font size">A+</button>
+              </div>
+            </div>
+
+            <div class="settings-card-sep"></div>
+
+            <div class="settings-field-col">
+              <div class="settings-field-info">
+                <div class="settings-label">Color palette</div>
+                <div class="settings-hint">Terminal foreground, background, cursor, and 16 ANSI colors</div>
+              </div>
+
+              <div class="term-preview" data-term-preview>
+                <div class="term-preview-bg" data-term-preview-bg hidden></div>
+                <div class="term-preview-content" data-term-preview-content>
+                  <div class="term-preview-line">
+                    <span class="tp-c2">user@wterm</span><span class="tp-fg">:</span><span class="tp-c4">~/projects/app</span><span class="tp-fg">$ git status -sb</span>
+                  </div>
+                  <div class="term-preview-line">
+                    <span class="tp-c6">## main...origin/main</span>
+                  </div>
+                  <div class="term-preview-line">
+                    <span class="tp-c3"> M</span> <span class="tp-fg">src/main.js</span>&nbsp;&nbsp;<span class="tp-c1">D</span> <span class="tp-fg">old.css</span>&nbsp;&nbsp;<span class="tp-c5">??</span> <span class="tp-fg">themes.js</span>
+                  </div>
+                  <div class="term-preview-line">
+                    <span class="tp-c2">user@wterm</span><span class="tp-fg">:</span><span class="tp-c4">~/projects/app</span><span class="tp-fg">$ </span><span class="tp-cursor">&nbsp;</span>
+                  </div>
+                </div>
+              </div>
+
+              <div class="palette-grid-page" data-palette-grid role="radiogroup" aria-label="Color palette"></div>
+            </div>
+          </section>
+
+          <section class="settings-card">
+            <div class="settings-card-head">
+              <div>
+                <h2 class="settings-card-title">Background Image</h2>
+                <p class="settings-card-desc">Optional terminal wallpaper stored locally in this browser only.</p>
+              </div>
+              <span class="settings-badge" title="Stored locally in this browser only">Local</span>
+            </div>
+
+            <input type="file" data-bg-image-input accept="image/*" hidden />
+
+            <div class="bg-page-row">
+              <div class="bg-actions">
+                <button class="btn btn-primary" type="button" data-btn-bg-upload>Choose image…</button>
+                <button class="btn btn-danger-subtle" type="button" data-btn-bg-clear hidden>Remove</button>
+              </div>
+              <div class="bg-preview-row" data-bg-preview-row hidden>
+                <img class="bg-preview-thumb" data-bg-preview-thumb alt="Background preview" />
+                <span class="bg-preview-name" data-bg-preview-name></span>
+              </div>
+            </div>
+
+            <div class="bg-controls-page" data-bg-controls hidden>
+              <label class="slider-row">
+                <div class="slider-meta">
+                  <span class="settings-sublabel">Tint opacity</span>
+                  <span class="slider-value" data-bg-opacity-value>78%</span>
+                </div>
+                <input
+                  class="settings-range"
+                  data-bg-opacity-range
+                  type="range"
+                  min="15"
+                  max="100"
+                  step="1"
+                  value="78"
+                />
+              </label>
+              <label class="slider-row">
+                <div class="slider-meta">
+                  <span class="settings-sublabel">Blur</span>
+                  <span class="slider-value" data-bg-blur-value>0px</span>
+                </div>
+                <input
+                  class="settings-range"
+                  data-bg-blur-range
+                  type="range"
+                  min="0"
+                  max="20"
+                  step="1"
+                  value="0"
+                />
+              </label>
+            </div>
+          </section>
+
+          <section class="settings-card">
+            <div class="settings-card-head">
+              <div>
+                <h2 class="settings-card-title">Keyboard Shortcuts</h2>
+                <p class="settings-card-desc">Quick navigation across terminal tabs.</p>
+              </div>
+            </div>
+            <div class="shortcuts-grid">
+              <div class="shortcut-row">
+                <span>New tab</span>
+                <kbd><span data-alt-label>Alt</span> + T</kbd>
+              </div>
+              <div class="shortcut-row">
+                <span>Close tab</span>
+                <kbd><span data-alt-label>Alt</span> + W</kbd>
+              </div>
+              <div class="shortcut-row">
+                <span>Prev / Next tab</span>
+                <kbd><span data-alt-label>Alt</span> + [ / ]</kbd>
+              </div>
+              <div class="shortcut-row">
+                <span>Jump to tab</span>
+                <kbd><span data-alt-label>Alt</span> + 1–9</kbd>
+              </div>
+            </div>
+          </section>
+        </div>
+      </div>
+    </template>
+
     <script type="module" src="/src/main.js"></script>
   </body>
 </html>

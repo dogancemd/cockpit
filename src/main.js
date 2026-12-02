@@ -1,7 +1,23 @@
 import "@wterm/dom/css";
 import "./style.css";
 import { WTerm } from "@wterm/dom";
+import {
+  COLOR_PALETTES,
+  getPaletteById,
+  hexToRgba,
+  paletteToWTermColors,
+} from "./themes.js";
+import {
+  DEFAULT_BG_OPACITY,
+  DEFAULT_BG_BLUR,
+  loadLocalBackground,
+  saveLocalBackground,
+  clearLocalBackground,
+  readImageFileAsDataUrl,
+} from "./background-store.js";
 
+const STORAGE_THEME_KEY = "wterm.uiTheme";
+const STORAGE_PALETTE_KEY = "wterm.colorPalette";
 const STORAGE_LAYOUT_KEY = "wterm.tabLayout";
 const STORAGE_COLLAPSED_KEY = "wterm.tabsCollapsed";
 const STORAGE_SIDEBAR_WIDTH_KEY = "wterm.sidebarWidth";
@@ -19,17 +35,22 @@ const sidebarResizerEl = document.getElementById("sidebar-resizer");
 const toggleTabsBtn = document.getElementById("btn-toggle-tabs");
 const activeTitleEl = document.getElementById("active-title");
 const wrapEl = document.getElementById("terminal-wrap");
+const terminalBgLayerEl = document.getElementById("terminal-bg-layer");
+const terminalBgImageEl = document.getElementById("terminal-bg-image");
 const sizeEl = document.getElementById("term-size");
 const reconnectBtn = document.getElementById("btn-reconnect");
 const fontDecBtn = document.getElementById("btn-font-dec");
 const fontIncBtn = document.getElementById("btn-font-inc");
 const settingsBtn = document.getElementById("btn-settings");
 const settingsPopover = document.getElementById("settings-popover");
-const layoutOptionBtns = Array.from(document.querySelectorAll("[data-layout-option]"));
+const moreSettingsBtn = document.getElementById("btn-more-settings");
+const settingsPageTemplate = document.getElementById("settings-page-template");
+const layoutOptionBtns = Array.from(settingsPopover.querySelectorAll("[data-layout-option]"));
 const contextMenuEl = document.getElementById("tab-context-menu");
 const ctxRenameBtn = document.getElementById("ctx-rename");
 const ctxResetNameBtn = document.getElementById("ctx-reset-name");
 const ctxCloseBtn = document.getElementById("ctx-close");
+const ctxSepEl = contextMenuEl.querySelector(".context-menu-sep");
 const termContextMenuEl = document.getElementById("term-context-menu");
 const termCtxCopyBtn = document.getElementById("term-ctx-copy");
 const termCtxPasteBtn = document.getElementById("term-ctx-paste");
@@ -48,10 +69,36 @@ if (isMac) {
 
 const tabs = [];
 let activeTab = null;
+let settingsTab = null;
+let settingsPageRefs = null;
 let contextMenuTab = null;
 let termContextTab = null;
 let toastTimer = 0;
 let fontSize = 14;
+let currentUiTheme = "dark";
+let currentPaletteId = "default";
+let currentTabLayout = "horizontal";
+let localBackground = null;
+const systemLightQuery = window.matchMedia("(prefers-color-scheme: light)");
+
+async function fetchDisplaySettings() {
+  const res = await fetch("/api/settings", { cache: "no-store" });
+  if (!res.ok) throw new Error(`Failed to fetch display settings (${res.status})`);
+  const data = await res.json();
+  return data.settings && typeof data.settings === "object" ? data.settings : null;
+}
+
+async function saveServerDisplaySettings(patch) {
+  try {
+    await fetch("/api/settings", {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(patch),
+    });
+  } catch {
+    // Ignore transient network errors; cached locally until next sync.
+  }
+}
 
 async function fetchSessions() {
   const res = await fetch("/api/sessions", { cache: "no-store" });
@@ -95,31 +142,250 @@ async function deleteRemoteSession(sessionId) {
   }
 }
 
+function resolveEffectiveUiTheme(theme) {
+  if (theme === "light") return "light";
+  if (theme === "system") return systemLightQuery.matches ? "light" : "dark";
+  return "dark";
+}
+
+function syncSettingsPageState() {
+  if (!settingsPageRefs) return;
+
+  for (const btn of settingsPageRefs.themeOptionBtns) {
+    const isSelected = btn.dataset.themeOption === currentUiTheme;
+    btn.setAttribute("aria-checked", isSelected ? "true" : "false");
+  }
+
+  for (const btn of settingsPageRefs.layoutOptionBtns) {
+    const isSelected = btn.dataset.layoutOption === currentTabLayout;
+    btn.setAttribute("aria-checked", isSelected ? "true" : "false");
+  }
+
+  settingsPageRefs.fontValEl.textContent = `${fontSize}px`;
+
+  for (const [id, btn] of settingsPageRefs.paletteOptionBtns.entries()) {
+    btn.setAttribute("aria-checked", id === currentPaletteId ? "true" : "false");
+  }
+
+  const palette = getPaletteById(currentPaletteId);
+  const hasBgImage = Boolean(localBackground?.dataUrl);
+
+  const preview = settingsPageRefs.termPreviewEl;
+  preview.style.setProperty(
+    "--preview-bg",
+    hasBgImage ? hexToRgba(palette.bg, localBackground.opacity) : palette.bg
+  );
+  preview.style.setProperty("--preview-fg", palette.fg);
+  preview.style.setProperty("--preview-cursor", palette.cursor);
+  for (let i = 1; i <= 6; i++) {
+    preview.style.setProperty(`--preview-c${i}`, palette.colors[i]);
+  }
+
+  settingsPageRefs.termPreviewBgEl.hidden = !hasBgImage;
+  if (hasBgImage) {
+    settingsPageRefs.termPreviewBgEl.style.backgroundImage = `url("${localBackground.dataUrl.replace(/"/g, '\\"')}")`;
+    settingsPageRefs.termPreviewBgEl.style.setProperty("--preview-bg-blur", `${localBackground.blur}px`);
+
+    settingsPageRefs.bgUploadBtn.textContent = "Change image…";
+    settingsPageRefs.bgClearBtn.hidden = false;
+    settingsPageRefs.bgPreviewRow.hidden = false;
+    settingsPageRefs.bgPreviewThumb.src = localBackground.dataUrl;
+    settingsPageRefs.bgPreviewName.textContent = localBackground.name;
+    settingsPageRefs.bgPreviewName.title = localBackground.name;
+    settingsPageRefs.bgControlsEl.hidden = false;
+
+    const opacityPct = Math.round(localBackground.opacity * 100);
+    settingsPageRefs.bgOpacityRange.value = String(opacityPct);
+    settingsPageRefs.bgOpacityValue.textContent = `${opacityPct}%`;
+    settingsPageRefs.bgBlurRange.value = String(localBackground.blur);
+    settingsPageRefs.bgBlurValue.textContent = `${localBackground.blur}px`;
+  } else {
+    settingsPageRefs.termPreviewBgEl.style.backgroundImage = "";
+    settingsPageRefs.termPreviewBgEl.style.removeProperty("--preview-bg-blur");
+
+    settingsPageRefs.bgUploadBtn.textContent = "Choose image…";
+    settingsPageRefs.bgClearBtn.hidden = true;
+    settingsPageRefs.bgPreviewRow.hidden = true;
+    settingsPageRefs.bgPreviewThumb.removeAttribute("src");
+    settingsPageRefs.bgPreviewName.textContent = "";
+    settingsPageRefs.bgControlsEl.hidden = true;
+  }
+}
+
+function setUiTheme(theme, { persist = true, persistServer = true } = {}) {
+  const normalized = theme === "light" || theme === "system" ? theme : "dark";
+  currentUiTheme = normalized;
+  document.documentElement.dataset.theme = resolveEffectiveUiTheme(normalized);
+  syncSettingsPageState();
+
+  if (persist) {
+    try {
+      localStorage.setItem(STORAGE_THEME_KEY, normalized);
+    } catch {
+      // Ignore storage errors.
+    }
+  }
+
+  if (persistServer) {
+    saveServerDisplaySettings({ theme: normalized });
+  }
+}
+
+systemLightQuery.addEventListener("change", () => {
+  if (currentUiTheme === "system") {
+    document.documentElement.dataset.theme = resolveEffectiveUiTheme("system");
+  }
+});
+
+function applyPaletteToPane(paneEl, term = null) {
+  const palette = getPaletteById(currentPaletteId);
+  const hasBgImage = Boolean(localBackground?.dataUrl);
+
+  if (term) {
+    try {
+      term.setThemeColors(paletteToWTermColors(palette));
+    } catch {
+      // Ignore if core is not ready yet.
+    }
+  }
+
+  paneEl.classList.toggle("has-bg-image", hasBgImage);
+  paneEl.style.setProperty("--term-bg-opaque", palette.bg);
+  paneEl.style.setProperty(
+    "--term-bg",
+    hasBgImage ? hexToRgba(palette.bg, localBackground.opacity) : palette.bg
+  );
+  paneEl.style.setProperty("--term-fg", palette.fg);
+  paneEl.style.setProperty("--term-cursor", palette.cursor);
+  paneEl.style.setProperty("--term-selection-bg", palette.selection);
+
+  for (let i = 0; i < palette.colors.length; i++) {
+    paneEl.style.setProperty(`--term-color-${i}`, palette.colors[i]);
+  }
+}
+
+function applyPaletteToAllPanes() {
+  for (const tab of tabs) {
+    if (tab.kind === "settings") continue;
+    applyPaletteToPane(tab.paneEl, tab.term);
+  }
+  syncSettingsPageState();
+}
+
+function setColorPalette(paletteId, { persist = true, persistServer = true } = {}) {
+  const palette = getPaletteById(paletteId);
+  currentPaletteId = palette.id;
+
+  applyPaletteToAllPanes();
+
+  if (persist) {
+    try {
+      localStorage.setItem(STORAGE_PALETTE_KEY, currentPaletteId);
+    } catch {
+      // Ignore storage errors.
+    }
+  }
+
+  if (persistServer) {
+    saveServerDisplaySettings({ colorPalette: currentPaletteId });
+  }
+}
+
+function buildPalettePickerInto(containerEl) {
+  containerEl.replaceChildren();
+  const btnMap = new Map();
+
+  for (const palette of COLOR_PALETTES) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "palette-card";
+    btn.setAttribute("role", "radio");
+    btn.setAttribute("aria-checked", palette.id === currentPaletteId ? "true" : "false");
+    btn.dataset.paletteOption = palette.id;
+    btn.title = palette.name;
+
+    const swatch = document.createElement("div");
+    swatch.className = "palette-swatch";
+    swatch.style.background = palette.bg;
+
+    const dots = document.createElement("div");
+    dots.className = "palette-dots";
+    for (const idx of [1, 2, 4, 5]) {
+      const dot = document.createElement("span");
+      dot.className = "palette-dot";
+      dot.style.background = palette.colors[idx];
+      dots.appendChild(dot);
+    }
+
+    const fgBar = document.createElement("span");
+    fgBar.className = "palette-fg-bar";
+    fgBar.style.background = palette.fg;
+
+    swatch.append(dots, fgBar);
+
+    const nameEl = document.createElement("span");
+    nameEl.className = "palette-name";
+    nameEl.textContent = palette.name;
+
+    btn.append(swatch, nameEl);
+    btn.addEventListener("click", () => setColorPalette(palette.id));
+
+    containerEl.appendChild(btn);
+    btnMap.set(palette.id, btn);
+  }
+
+  return btnMap;
+}
+
+function applyLocalBackground(record) {
+  localBackground = record;
+  const hasImage = Boolean(record?.dataUrl);
+
+  terminalBgLayerEl.hidden = !hasImage;
+  if (hasImage) {
+    terminalBgImageEl.style.backgroundImage = `url("${record.dataUrl.replace(/"/g, '\\"')}")`;
+    terminalBgImageEl.style.setProperty("--term-bg-blur", `${record.blur}px`);
+  } else {
+    terminalBgImageEl.style.backgroundImage = "";
+    terminalBgImageEl.style.removeProperty("--term-bg-blur");
+  }
+
+  applyPaletteToAllPanes();
+}
+
 function applyFontSizeToPane(paneEl) {
   const rowHeight = Math.ceil(fontSize * 1.25);
   paneEl.style.setProperty("--term-font-size", `${fontSize}px`);
   paneEl.style.setProperty("--term-row-height", `${rowHeight}px`);
 }
 
-function loadSavedFontSize() {
+function loadCachedDisplaySettings() {
   try {
-    const saved = Number.parseInt(localStorage.getItem(STORAGE_FONT_KEY), 10);
-    if (Number.isFinite(saved) && saved >= 10 && saved <= 28) {
-      fontSize = saved;
+    const savedTheme = localStorage.getItem(STORAGE_THEME_KEY);
+    if (savedTheme) setUiTheme(savedTheme, { persist: false, persistServer: false });
+
+    const savedPalette = localStorage.getItem(STORAGE_PALETTE_KEY);
+    if (savedPalette) setColorPalette(savedPalette, { persist: false, persistServer: false });
+
+    const savedFont = Number.parseInt(localStorage.getItem(STORAGE_FONT_KEY), 10);
+    if (Number.isFinite(savedFont) && savedFont >= 10 && savedFont <= 28) {
+      fontSize = savedFont;
     }
   } catch {
     // Ignore storage errors.
   }
 }
 
-function setTabLayout(layout, { persist = true, refit = true } = {}) {
+function setTabLayout(layout, { persist = true, persistServer = true, refit = true } = {}) {
   const normalized = layout === "vertical" ? "vertical" : "horizontal";
+  currentTabLayout = normalized;
   appEl.dataset.tabLayout = normalized;
 
   for (const btn of layoutOptionBtns) {
     const isSelected = btn.dataset.layoutOption === normalized;
     btn.setAttribute("aria-checked", isSelected ? "true" : "false");
   }
+  syncSettingsPageState();
 
   if (persist) {
     try {
@@ -127,6 +393,10 @@ function setTabLayout(layout, { persist = true, refit = true } = {}) {
     } catch {
       // Ignore storage errors.
     }
+  }
+
+  if (persistServer) {
+    saveServerDisplaySettings({ tabLayout: normalized });
   }
 
   if (refit && activeTab?.term) {
@@ -205,7 +475,7 @@ function loadSavedLayout() {
     // Ignore storage errors.
   }
   setSidebarWidth(savedWidth, { persist: false, refit: false });
-  setTabLayout(saved, { persist: false, refit: false });
+  setTabLayout(saved, { persist: false, persistServer: false, refit: false });
   setTabsCollapsed(collapsed, { persist: false, refit: false });
 }
 
@@ -223,6 +493,14 @@ function updateTopbarForActive() {
     reconnectBtn.hidden = true;
     activeTitleEl.textContent = "wterm";
     document.title = "wterm";
+    return;
+  }
+
+  if (activeTab.kind === "settings") {
+    sizeEl.textContent = "";
+    reconnectBtn.hidden = true;
+    activeTitleEl.textContent = "Settings";
+    document.title = "Settings — wterm";
     return;
   }
 
@@ -366,7 +644,10 @@ function openContextMenu(tab, clientX, clientY) {
   setSettingsOpen(false);
   closeTermContextMenu();
   contextMenuTab = tab;
-  ctxResetNameBtn.hidden = !tab.customTitle;
+  const isSettings = tab.kind === "settings";
+  ctxRenameBtn.hidden = isSettings;
+  ctxResetNameBtn.hidden = isSettings || !tab.customTitle;
+  if (ctxSepEl) ctxSepEl.hidden = isSettings;
   positionMenu(contextMenuEl, clientX, clientY);
 }
 
@@ -512,7 +793,7 @@ function activateTab(tab) {
 
   activeTab = tab;
   try {
-    if (tab.sessionId) {
+    if (tab.kind !== "settings" && tab.sessionId) {
       localStorage.setItem(STORAGE_ACTIVE_SESSION_KEY, tab.sessionId);
     }
   } catch {
@@ -542,7 +823,12 @@ function closeTab(tab) {
   clearTimeout(tab.resizeTimer);
   tabs.splice(idx, 1);
 
-  if (tab.sessionId && !tab.exited) {
+  if (tab === settingsTab) {
+    settingsTab = null;
+    settingsPageRefs = null;
+  }
+
+  if (tab.kind !== "settings" && tab.sessionId && !tab.exited) {
     deleteRemoteSession(tab.sessionId);
   }
 
@@ -610,9 +896,11 @@ async function openTabForSession(sessionInfo, { activate = true } = {}) {
   const paneEl = document.createElement("div");
   paneEl.className = "terminal-pane";
   applyFontSizeToPane(paneEl);
+  applyPaletteToPane(paneEl);
   wrapEl.appendChild(paneEl);
 
   const tab = {
+    kind: "terminal",
     sessionId: sessionInfo.id,
     defaultTitle,
     shellTitle: "",
@@ -727,6 +1015,7 @@ async function openTabForSession(sessionInfo, { activate = true } = {}) {
       term.destroy();
       return tab;
     }
+    applyPaletteToPane(paneEl, term);
     term.fit();
     if (tab !== activeTab) {
       term.setRenderingPaused(true);
@@ -754,19 +1043,229 @@ async function createNewTab() {
   }
 }
 
-function setFontSize(nextSize) {
+function openSettingsTab() {
+  if (settingsTab && !settingsTab.closed) {
+    activateTab(settingsTab);
+    return settingsTab;
+  }
+
+  const tabEl = document.createElement("div");
+  tabEl.className = "tab";
+  tabEl.setAttribute("role", "tab");
+  tabEl.setAttribute("aria-selected", "false");
+  tabEl.title = "Settings";
+
+  const iconEl = document.createElement("span");
+  iconEl.className = "tab-icon";
+  iconEl.innerHTML =
+    '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"></circle><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h.01a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"></path></svg>';
+
+  const titleEl = document.createElement("span");
+  titleEl.className = "tab-title";
+  titleEl.textContent = "Settings";
+
+  const closeEl = document.createElement("button");
+  closeEl.className = "tab-close";
+  closeEl.type = "button";
+  closeEl.title = "Close tab";
+  closeEl.setAttribute("aria-label", "Close Settings");
+  closeEl.textContent = "×";
+
+  tabEl.append(iconEl, titleEl, closeEl);
+  tabsEl.appendChild(tabEl);
+
+  const paneEl = document.createElement("div");
+  paneEl.className = "settings-pane";
+  paneEl.appendChild(settingsPageTemplate.content.cloneNode(true));
+  wrapEl.appendChild(paneEl);
+
+  if (isMac) {
+    for (const el of paneEl.querySelectorAll("[data-alt-label]")) {
+      el.textContent = "Option";
+    }
+  }
+
+  const themeBtns = Array.from(paneEl.querySelectorAll("[data-theme-option]"));
+  const layoutBtns = Array.from(paneEl.querySelectorAll("[data-layout-option]"));
+  const fontDec = paneEl.querySelector("[data-settings-font-dec]");
+  const fontInc = paneEl.querySelector("[data-settings-font-inc]");
+  const fontValEl = paneEl.querySelector("[data-settings-font-val]");
+  const paletteGrid = paneEl.querySelector("[data-palette-grid]");
+  const paletteOptionBtns = buildPalettePickerInto(paletteGrid);
+  const termPreviewEl = paneEl.querySelector("[data-term-preview]");
+  const termPreviewBgEl = paneEl.querySelector("[data-term-preview-bg]");
+  const bgInput = paneEl.querySelector("[data-bg-image-input]");
+  const bgUploadBtn = paneEl.querySelector("[data-btn-bg-upload]");
+  const bgClearBtn = paneEl.querySelector("[data-btn-bg-clear]");
+  const bgPreviewRow = paneEl.querySelector("[data-bg-preview-row]");
+  const bgPreviewThumb = paneEl.querySelector("[data-bg-preview-thumb]");
+  const bgPreviewName = paneEl.querySelector("[data-bg-preview-name]");
+  const bgControlsEl = paneEl.querySelector("[data-bg-controls]");
+  const bgOpacityRange = paneEl.querySelector("[data-bg-opacity-range]");
+  const bgOpacityValue = paneEl.querySelector("[data-bg-opacity-value]");
+  const bgBlurRange = paneEl.querySelector("[data-bg-blur-range]");
+  const bgBlurValue = paneEl.querySelector("[data-bg-blur-value]");
+
+  for (const btn of themeBtns) {
+    btn.addEventListener("click", () => setUiTheme(btn.dataset.themeOption));
+  }
+
+  for (const btn of layoutBtns) {
+    btn.addEventListener("click", () => {
+      setTabsCollapsed(false, { persist: true, refit: false });
+      setTabLayout(btn.dataset.layoutOption);
+    });
+  }
+
+  fontDec.addEventListener("click", () => setFontSize(fontSize - 1, { focus: false }));
+  fontInc.addEventListener("click", () => setFontSize(fontSize + 1, { focus: false }));
+
+  bgUploadBtn.addEventListener("click", () => bgInput.click());
+
+  bgInput.addEventListener("change", async () => {
+    const file = bgInput.files?.[0];
+    bgInput.value = "";
+    if (!file) return;
+    if (!file.type.startsWith("image/")) {
+      showToast("Please select an image file");
+      return;
+    }
+    try {
+      const dataUrl = await readImageFileAsDataUrl(file);
+      const saved = await saveLocalBackground({
+        dataUrl,
+        name: file.name,
+        opacity: localBackground?.opacity ?? DEFAULT_BG_OPACITY,
+        blur: localBackground?.blur ?? DEFAULT_BG_BLUR,
+      });
+      applyLocalBackground(saved);
+      showToast("Background image saved locally");
+    } catch (err) {
+      console.error("Failed to load background image:", err);
+      showToast("Failed to save background image");
+    }
+  });
+
+  bgClearBtn.addEventListener("click", async () => {
+    await clearLocalBackground();
+    applyLocalBackground(null);
+    showToast("Background image removed");
+  });
+
+  bgOpacityRange.addEventListener("input", () => {
+    if (!localBackground) return;
+    const pct = Number.parseInt(bgOpacityRange.value, 10);
+    if (!Number.isFinite(pct)) return;
+    localBackground = { ...localBackground, opacity: pct / 100 };
+    applyPaletteToAllPanes();
+  });
+
+  bgOpacityRange.addEventListener("change", async () => {
+    if (!localBackground) return;
+    try {
+      await saveLocalBackground(localBackground);
+    } catch (err) {
+      console.error("Failed to save background opacity:", err);
+    }
+  });
+
+  bgBlurRange.addEventListener("input", () => {
+    if (!localBackground) return;
+    const blur = Number.parseInt(bgBlurRange.value, 10);
+    if (!Number.isFinite(blur)) return;
+    localBackground = { ...localBackground, blur };
+    terminalBgImageEl.style.setProperty("--term-bg-blur", `${blur}px`);
+    syncSettingsPageState();
+  });
+
+  bgBlurRange.addEventListener("change", async () => {
+    if (!localBackground) return;
+    try {
+      await saveLocalBackground(localBackground);
+    } catch (err) {
+      console.error("Failed to save background blur:", err);
+    }
+  });
+
+  const tab = {
+    kind: "settings",
+    sessionId: null,
+    title: "Settings",
+    tabEl,
+    titleEl,
+    paneEl,
+    term: null,
+    ws: null,
+    resizeTimer: 0,
+    closed: false,
+  };
+
+  settingsTab = tab;
+  settingsPageRefs = {
+    themeOptionBtns: themeBtns,
+    layoutOptionBtns: layoutBtns,
+    fontValEl,
+    paletteOptionBtns,
+    termPreviewEl,
+    termPreviewBgEl,
+    bgUploadBtn,
+    bgClearBtn,
+    bgPreviewRow,
+    bgPreviewThumb,
+    bgPreviewName,
+    bgControlsEl,
+    bgOpacityRange,
+    bgOpacityValue,
+    bgBlurRange,
+    bgBlurValue,
+  };
+
+  tabs.push(tab);
+
+  tabEl.addEventListener("click", () => activateTab(tab));
+  tabEl.addEventListener("contextmenu", (event) => {
+    event.preventDefault();
+    event.stopPropagation();
+    openContextMenu(tab, event.clientX, event.clientY);
+  });
+  tabEl.addEventListener("auxclick", (event) => {
+    if (event.button === 1) {
+      event.preventDefault();
+      closeTab(tab);
+    }
+  });
+  closeEl.addEventListener("click", (event) => {
+    event.stopPropagation();
+    closeTab(tab);
+  });
+
+  syncSettingsPageState();
+  activateTab(tab);
+  return tab;
+}
+
+function setFontSize(nextSize, { persist = true, persistServer = true, focus = true } = {}) {
   fontSize = Math.max(10, Math.min(28, nextSize));
-  try {
-    localStorage.setItem(STORAGE_FONT_KEY, String(fontSize));
-  } catch {
-    // Ignore storage errors.
+  if (persist) {
+    try {
+      localStorage.setItem(STORAGE_FONT_KEY, String(fontSize));
+    } catch {
+      // Ignore storage errors.
+    }
+  }
+  if (persistServer) {
+    saveServerDisplaySettings({ fontSize });
   }
   for (const tab of tabs) {
+    if (tab.kind === "settings") continue;
     applyFontSizeToPane(tab.paneEl);
   }
+  syncSettingsPageState();
   // @wterm/dom's ResizeObserver on .term-size-probe automatically refits once
   // when --term-font-size / --term-row-height change, avoiding a double resize.
-  activeTab?.term?.focus();
+  if (focus) {
+    activeTab?.term?.focus();
+  }
 }
 
 newTabBtn.addEventListener("click", () => createNewTab());
@@ -855,6 +1354,11 @@ settingsBtn.addEventListener("click", (event) => {
   setSettingsOpen(settingsPopover.hidden);
 });
 
+moreSettingsBtn.addEventListener("click", () => {
+  setSettingsOpen(false);
+  openSettingsTab();
+});
+
 for (const btn of layoutOptionBtns) {
   btn.addEventListener("click", () => {
     setTabsCollapsed(false, { persist: true, refit: false });
@@ -920,7 +1424,7 @@ termCtxSelectAllBtn.addEventListener("click", () => {
 });
 
 document.addEventListener("paste", (event) => {
-  if (!activeTab || activeTab.closed) return;
+  if (!activeTab || activeTab.closed || activeTab.kind !== "terminal") return;
   const target = event.target;
   if (
     target instanceof Element &&
@@ -1034,8 +1538,33 @@ document.addEventListener("keydown", (event) => {
 });
 
 async function bootstrap() {
-  loadSavedFontSize();
+  loadCachedDisplaySettings();
   loadSavedLayout();
+
+  const [serverSettings, savedBg] = await Promise.all([
+    fetchDisplaySettings().catch((err) => {
+      console.error("Failed to load server display settings:", err);
+      return null;
+    }),
+    loadLocalBackground().catch(() => null),
+  ]);
+
+  if (serverSettings) {
+    if (serverSettings.theme) {
+      setUiTheme(serverSettings.theme, { persist: true, persistServer: false });
+    }
+    if (serverSettings.colorPalette) {
+      setColorPalette(serverSettings.colorPalette, { persist: true, persistServer: false });
+    }
+    if (serverSettings.tabLayout) {
+      setTabLayout(serverSettings.tabLayout, { persist: true, persistServer: false, refit: false });
+    }
+    if (Number.isFinite(serverSettings.fontSize)) {
+      setFontSize(serverSettings.fontSize, { persist: true, persistServer: false, focus: false });
+    }
+  }
+
+  applyLocalBackground(savedBg);
 
   let savedActiveId = null;
   try {
