@@ -76,43 +76,57 @@ body {
   padding: 0;
   width: 100%;
   height: 100%;
+  height: 100dvh;
   background: var(--ui-bg);
   color: var(--ui-text);
   font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
   overflow: hidden;
+  overscroll-behavior: none;
+  -webkit-text-size-adjust: 100%;
+}
+
+button {
+  touch-action: manipulation;
 }
 
 .app {
   display: grid;
   width: 100%;
   height: 100%;
+  height: var(--app-height, 100dvh);
+  padding-top: env(safe-area-inset-top, 0px);
+  padding-left: env(safe-area-inset-left, 0px);
+  padding-right: env(safe-area-inset-right, 0px);
 }
 
 /* Horizontal (top) tab layout */
 .app[data-tab-layout="horizontal"] {
   grid-template-columns: 1fr auto;
-  grid-template-rows: 40px 1fr;
+  grid-template-rows: 40px 1fr auto;
   grid-template-areas:
     "tabbar controls"
-    "terminal terminal";
+    "terminal terminal"
+    "keybar keybar";
 }
 
 /* Vertical (left sidebar) tab layout */
 .app[data-tab-layout="vertical"] {
   grid-template-columns: var(--sidebar-width, 220px) 1fr;
-  grid-template-rows: 40px 1fr;
+  grid-template-rows: 40px 1fr auto;
   grid-template-areas:
     "tabbar controls"
-    "tabbar terminal";
+    "tabbar terminal"
+    "tabbar keybar";
 }
 
 /* Collapsed tabs (works in both horizontal and vertical layouts) */
 .app[data-tabs-collapsed="true"] {
   grid-template-columns: 1fr;
-  grid-template-rows: 40px 1fr;
+  grid-template-rows: 40px 1fr auto;
   grid-template-areas:
     "controls"
-    "terminal";
+    "terminal"
+    "keybar";
 }
 
 .app[data-tabs-collapsed="true"] .tabbar {
@@ -335,6 +349,19 @@ body {
   box-shadow: var(--ui-shadow-toast);
   z-index: 300;
   pointer-events: none;
+}
+
+.toast.toast-interactive {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  pointer-events: auto;
+}
+
+.toast-action {
+  height: 24px;
+  padding: 0 10px;
+  font-size: 12px;
 }
 
 .tab-close {
@@ -899,6 +926,45 @@ body {
   background: var(--term-bg-opaque, var(--term-bg));
 }
 
+/* Clickable terminal links overlay */
+.terminal-pane.term-link-hover,
+.terminal-pane.term-link-hover .term-row,
+.terminal-pane.term-link-hover .term-link {
+  cursor: pointer;
+}
+
+.term-link-overlay {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 5;
+}
+
+.term-link-underline {
+  position: absolute;
+  height: 1.5px;
+  background: var(--term-cursor, #38bdf8);
+  border-radius: 1px;
+  opacity: 0.9;
+}
+
+.term-link-tooltip {
+  position: absolute;
+  max-width: 380px;
+  padding: 3px 8px;
+  border-radius: 5px;
+  background: var(--ui-surface-raised);
+  border: 1px solid var(--ui-border-strong);
+  color: var(--ui-text);
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  font-size: 11.5px;
+  line-height: 1.35;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  box-shadow: var(--ui-shadow-toast);
+}
+
 /* Settings tab page */
 .settings-pane {
   position: absolute;
@@ -1119,4 +1185,252 @@ body {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
   gap: 10px 24px;
+}
+
+/* Mobile / touch accessory keybar */
+.btn-keybar-toggle[aria-pressed="true"] {
+  background: var(--ui-btn-hover);
+  border-color: var(--ui-accent-border);
+  color: var(--ui-text-strong);
+}
+
+.mobile-keybar {
+  grid-area: keybar;
+  background: var(--ui-surface);
+  border-top: 1px solid var(--ui-border);
+  padding: 6px 6px calc(6px + env(safe-area-inset-bottom, 0px));
+  user-select: none;
+  -webkit-user-select: none;
+  min-width: 0;
+}
+
+.mobile-keybar[hidden] {
+  display: none;
+}
+
+.mobile-keybar-scroll {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: none;
+  -webkit-overflow-scrolling: touch;
+}
+
+.mobile-keybar-scroll::-webkit-scrollbar {
+  display: none;
+}
+
+.mkey {
+  appearance: none;
+  flex-shrink: 0;
+  min-width: 40px;
+  height: 36px;
+  padding: 0 10px;
+  border-radius: 6px;
+  border: 1px solid var(--ui-border-strong);
+  background: var(--ui-btn-bg);
+  color: var(--ui-text);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  touch-action: manipulation;
+  transition: background 0.1s ease, border-color 0.1s ease, color 0.1s ease;
+}
+
+.mkey:active {
+  background: var(--ui-btn-hover);
+  border-color: var(--ui-accent-border);
+}
+
+.mkey-mod[aria-pressed="true"] {
+  background: var(--ui-accent);
+  border-color: var(--ui-accent-border);
+  color: #ffffff;
+}
+
+.mkey-accent {
+  color: var(--ui-danger-subtle-text);
+  border-color: var(--ui-danger-subtle-border);
+  background: var(--ui-danger-subtle-bg);
+}
+
+/* Mobile drawer backdrop */
+.drawer-backdrop {
+  display: none;
+}
+
+/* Touch scrolling */
+.wterm,
+.tabs,
+.settings-pane {
+  -webkit-overflow-scrolling: touch;
+}
+
+.terminal-pane.wterm {
+  touch-action: pan-y;
+  overscroll-behavior: contain;
+}
+
+/* Responsive mobile & tablet layout */
+@media (max-width: 768px) {
+  .app[data-tab-layout="horizontal"] {
+    grid-template-columns: 1fr;
+    grid-template-rows: 44px 40px 1fr auto;
+    grid-template-areas:
+      "controls"
+      "tabbar"
+      "terminal"
+      "keybar";
+  }
+
+  .app[data-tab-layout="horizontal"][data-tabs-collapsed="true"] {
+    grid-template-rows: 44px 1fr auto;
+    grid-template-areas:
+      "controls"
+      "terminal"
+      "keybar";
+  }
+
+  /* Vertical layout becomes a slide-over drawer on mobile */
+  .app[data-tab-layout="vertical"] {
+    grid-template-columns: 1fr;
+    grid-template-rows: 44px 1fr auto;
+    grid-template-areas:
+      "controls"
+      "terminal"
+      "keybar";
+  }
+
+  .app[data-tab-layout="vertical"] .tabbar {
+    position: fixed;
+    top: env(safe-area-inset-top, 0px);
+    left: 0;
+    bottom: 0;
+    width: min(280px, 82vw);
+    z-index: 95;
+    box-shadow: var(--ui-shadow-popover);
+    padding: 10px;
+    padding-bottom: calc(10px + env(safe-area-inset-bottom, 0px));
+  }
+
+  .app[data-tab-layout="vertical"] .sidebar-resizer {
+    display: none;
+  }
+
+  .app[data-tab-layout="vertical"]:not([data-tabs-collapsed="true"]) .drawer-backdrop:not([hidden]) {
+    display: block;
+    position: fixed;
+    inset: 0;
+    background: rgba(0, 0, 0, 0.45);
+    z-index: 90;
+  }
+
+  .app[data-tab-layout="horizontal"]:not([data-tabs-collapsed="true"]) .active-title {
+    display: block;
+  }
+
+  .controls {
+    padding: 0 8px;
+    gap: 6px;
+  }
+
+  .controls-right {
+    gap: 5px;
+  }
+
+  .btn {
+    height: 32px;
+    min-width: 32px;
+    padding: 0 9px;
+    font-size: 12.5px;
+  }
+
+  .btn-icon {
+    width: 34px;
+    padding: 0;
+  }
+
+  .app[data-tab-layout="horizontal"] .tab {
+    height: 32px;
+    min-width: 84px;
+    max-width: 170px;
+  }
+
+  .app[data-tab-layout="vertical"] .tab {
+    height: 38px;
+  }
+
+  .tab-close {
+    width: 24px;
+    height: 24px;
+    font-size: 15px;
+  }
+
+  .app[data-tab-layout="horizontal"] .btn-new-tab {
+    width: 32px;
+    height: 32px;
+  }
+
+  .app[data-tab-layout="vertical"] .btn-new-tab {
+    height: 38px;
+  }
+
+  .terminal-wrap {
+    margin: 4px;
+    border-radius: 6px;
+  }
+
+  .terminal-pane,
+  .settings-pane,
+  .terminal-bg-layer {
+    border-radius: 6px;
+  }
+
+  .terminal-pane.wterm {
+    padding: 8px;
+  }
+
+  .settings-popover {
+    width: min(260px, calc(100vw - 16px));
+  }
+
+  .settings-page {
+    padding: 16px 12px 32px;
+  }
+
+  .settings-card {
+    padding: 14px 14px;
+    gap: 14px;
+  }
+
+  .settings-field-row {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 10px;
+  }
+
+  .settings-control-sm {
+    min-width: 0;
+    width: 100%;
+  }
+
+  .palette-grid-page {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .term-link-tooltip {
+    max-width: calc(100vw - 24px);
+  }
+}
+
+@media (max-width: 520px) {
+  .meta {
+    display: none;
+  }
 }

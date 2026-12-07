@@ -2,7 +2,12 @@
 <html lang="en">
   <head>
     <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1.0, viewport-fit=cover, interactive-widget=resizes-content"
+    />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
     <title>wterm</title>
   </head>
   <body>
@@ -44,6 +49,23 @@
           <span class="meta" id="term-size">--×--</span>
           <button class="btn" id="btn-font-dec" type="button" title="Decrease font size">A-</button>
           <button class="btn" id="btn-font-inc" type="button" title="Increase font size">A+</button>
+          <button
+            class="btn btn-icon btn-keybar-toggle"
+            id="btn-toggle-keybar"
+            type="button"
+            title="Toggle touch keyboard bar"
+            aria-label="Toggle touch keyboard bar"
+            aria-pressed="false"
+          >
+            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <rect x="2" y="5" width="20" height="14" rx="2"></rect>
+              <line x1="6" y1="9" x2="6.01" y2="9"></line>
+              <line x1="10" y1="9" x2="10.01" y2="9"></line>
+              <line x1="14" y1="9" x2="14.01" y2="9"></line>
+              <line x1="18" y1="9" x2="18.01" y2="9"></line>
+              <line x1="8" y1="15" x2="16" y2="15"></line>
+            </svg>
+          </button>
           <button class="btn btn-primary" id="btn-reconnect" type="button" hidden>Reconnect</button>
 
           <div class="settings-anchor">
@@ -122,6 +144,31 @@
           <div class="terminal-bg-image" id="terminal-bg-image"></div>
         </div>
       </main>
+
+      <div class="mobile-keybar" id="mobile-keybar" role="toolbar" aria-label="Terminal keys" hidden>
+        <div class="mobile-keybar-scroll">
+          <button class="mkey" type="button" data-mkey="esc">ESC</button>
+          <button class="mkey" type="button" data-mkey="tab">TAB</button>
+          <button class="mkey mkey-mod" type="button" data-mkey-mod="ctrl" aria-pressed="false">CTRL</button>
+          <button class="mkey mkey-mod" type="button" data-mkey-mod="alt" aria-pressed="false">ALT</button>
+          <button class="mkey mkey-accent" type="button" data-mkey="ctrl-c">^C</button>
+          <button class="mkey" type="button" data-mkey="left" aria-label="Left arrow">←</button>
+          <button class="mkey" type="button" data-mkey="down" aria-label="Down arrow">↓</button>
+          <button class="mkey" type="button" data-mkey="up" aria-label="Up arrow">↑</button>
+          <button class="mkey" type="button" data-mkey="right" aria-label="Right arrow">→</button>
+          <button class="mkey" type="button" data-mkey="pipe">|</button>
+          <button class="mkey" type="button" data-mkey="slash">/</button>
+          <button class="mkey" type="button" data-mkey="tilde">~</button>
+          <button class="mkey" type="button" data-mkey="dash">-</button>
+          <button class="mkey" type="button" data-mkey="home">HOME</button>
+          <button class="mkey" type="button" data-mkey="end">END</button>
+          <button class="mkey" type="button" data-mkey="pgup">PGUP</button>
+          <button class="mkey" type="button" data-mkey="pgdn">PGDN</button>
+          <button class="mkey" type="button" data-mkey="paste">PASTE</button>
+        </div>
+      </div>
+
+      <div class="drawer-backdrop" id="drawer-backdrop" hidden></div>
     </div>
     <div class="context-menu" id="tab-context-menu" role="menu" hidden>
       <button class="context-menu-item" id="ctx-rename" type="button" role="menuitem">Rename</button>
@@ -130,6 +177,9 @@
       <button class="context-menu-item context-menu-danger" id="ctx-close" type="button" role="menuitem">Close tab</button>
     </div>
     <div class="context-menu" id="term-context-menu" role="menu" hidden>
+      <button class="context-menu-item" id="term-ctx-open-link" type="button" role="menuitem" hidden>Open link</button>
+      <button class="context-menu-item" id="term-ctx-copy-link" type="button" role="menuitem" hidden>Copy link</button>
+      <div class="context-menu-sep" id="term-ctx-link-sep" hidden></div>
       <button class="context-menu-item" id="term-ctx-copy" type="button" role="menuitem">Copy</button>
       <button class="context-menu-item" id="term-ctx-paste" type="button" role="menuitem">Paste</button>
       <div class="context-menu-sep"></div>

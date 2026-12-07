@@ -114,6 +114,92 @@ function serializeSession(session) {
   };
 }
 
+const MAX_OSC52_PAYLOAD = 2 * 1024 * 1024;
+
+function createOsc52Parser(onClipboard) {
+  let state = 0; // 0: idle, 1: saw ESC, 2: saw ESC ], 3: saw '5', 4: saw '2', 5: saw ';', 6: reading payload, 7: saw ESC in payload
+  let payload = "";
+
+  function finishPayload() {
+    const semi = payload.indexOf(";");
+    if (semi !== -1) {
+      const b64 = payload.slice(semi + 1).replace(/\s+/g, "");
+      if (b64 && b64 !== "?") {
+        try {
+          const text = Buffer.from(b64, "base64").toString("utf8");
+          onClipboard(text);
+        } catch {
+          // Ignore malformed base64.
+        }
+      }
+    }
+    payload = "";
+    state = 0;
+  }
+
+  return function feed(text) {
+    for (let i = 0; i < text.length; i++) {
+      const ch = text[i];
+      if (state === 0) {
+        if (ch === "\x1b") state = 1;
+      } else if (state === 1) {
+        if (ch === "]") state = 2;
+        else if (ch === "\x1b") state = 1;
+        else state = 0;
+      } else if (state === 2) {
+        if (ch === "5") state = 3;
+        else if (ch === "\x1b") state = 1;
+        else state = 0;
+      } else if (state === 3) {
+        if (ch === "2") state = 4;
+        else if (ch === "\x1b") state = 1;
+        else state = 0;
+      } else if (state === 4) {
+        if (ch === ";") {
+          payload = "";
+          state = 6;
+        } else if (ch === "\x1b") {
+          state = 1;
+        } else {
+          state = 0;
+        }
+      } else if (state === 6) {
+        if (ch === "\x07") {
+          finishPayload();
+        } else if (ch === "\x1b") {
+          state = 7;
+        } else if (payload.length < MAX_OSC52_PAYLOAD) {
+          payload += ch;
+        } else {
+          payload = "";
+          state = 0;
+        }
+      } else if (state === 7) {
+        if (ch === "\\") {
+          finishPayload();
+        } else if (ch === "\x1b") {
+          // Handle doubled ESC (\x1b\x1b\\) from tmux DCS passthrough.
+          state = 7;
+        } else {
+          // Aborted OSC sequence; restart from this char.
+          payload = "";
+          state = ch === "]" ? 2 : 0;
+        }
+      }
+    }
+  };
+}
+
+function trackTerminalModes(session, text) {
+  const combined = session.modeScanTail + text;
+  const re = /\x1b\[\?2004([hl])/g;
+  let match;
+  while ((match = re.exec(combined)) !== null) {
+    session.bracketedPaste = match[1] === "h";
+  }
+  session.modeScanTail = combined.length > 16 ? combined.slice(-16) : combined;
+}
+
 function appendScrollback(session, chunkBuf) {
   session.scrollbackChunks.push(chunkBuf);
   session.scrollbackBytes += chunkBuf.length;
@@ -160,12 +246,25 @@ function createSession({ cols = 80, rows = 24, customTitle = null } = {}) {
     clients: new Set(),
     scrollbackChunks: [],
     scrollbackBytes: 0,
+    bracketedPaste: false,
+    modeScanTail: "",
     exited: false,
   };
 
   sessions.set(id, session);
 
+  const feedOsc52 = createOsc52Parser((text) => {
+    const payload = JSON.stringify({ type: "clipboard", text });
+    for (const client of session.clients) {
+      if (client.readyState === client.OPEN) {
+        client.send(payload);
+      }
+    }
+  });
+
   ptyProcess.onData((data) => {
+    trackTerminalModes(session, data);
+    feedOsc52(data);
     const buf = Buffer.from(data, "utf8");
     appendScrollback(session, buf);
     for (const client of session.clients) {
@@ -367,6 +466,9 @@ wss.on("connection", (ws, req) => {
   // Replay buffered output so reconnecting clients restore screen state and history.
   if (session.scrollbackChunks.length > 0) {
     ws.send(Buffer.concat(session.scrollbackChunks));
+  }
+  if (session.bracketedPaste) {
+    ws.send(Buffer.from("\x1b[?2004h", "utf8"));
   }
 
   ws.send(JSON.stringify({ type: "session", session: serializeSession(session) }));

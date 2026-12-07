@@ -15,6 +15,12 @@ import {
   clearLocalBackground,
   readImageFileAsDataUrl,
 } from "./background-store.js";
+import {
+  attachTerminalLinks,
+  hitTestTerminalLink,
+  openExternalUrl,
+} from "./terminal-links.js";
+import { attachMobileTouchScroll } from "./mobile-scroll.js";
 
 const STORAGE_THEME_KEY = "wterm.uiTheme";
 const STORAGE_PALETTE_KEY = "wterm.colorPalette";
@@ -23,6 +29,7 @@ const STORAGE_COLLAPSED_KEY = "wterm.tabsCollapsed";
 const STORAGE_SIDEBAR_WIDTH_KEY = "wterm.sidebarWidth";
 const STORAGE_FONT_KEY = "wterm.fontSize";
 const STORAGE_ACTIVE_SESSION_KEY = "wterm.activeSessionId";
+const STORAGE_KEYBAR_KEY = "wterm.mobileKeybar";
 const DEFAULT_SIDEBAR_WIDTH = 220;
 const MIN_SIDEBAR_WIDTH = 140;
 const MAX_SIDEBAR_WIDTH = 480;
@@ -37,10 +44,13 @@ const activeTitleEl = document.getElementById("active-title");
 const wrapEl = document.getElementById("terminal-wrap");
 const terminalBgLayerEl = document.getElementById("terminal-bg-layer");
 const terminalBgImageEl = document.getElementById("terminal-bg-image");
+const mobileKeybarEl = document.getElementById("mobile-keybar");
+const drawerBackdropEl = document.getElementById("drawer-backdrop");
 const sizeEl = document.getElementById("term-size");
 const reconnectBtn = document.getElementById("btn-reconnect");
 const fontDecBtn = document.getElementById("btn-font-dec");
 const fontIncBtn = document.getElementById("btn-font-inc");
+const toggleKeybarBtn = document.getElementById("btn-toggle-keybar");
 const settingsBtn = document.getElementById("btn-settings");
 const settingsPopover = document.getElementById("settings-popover");
 const moreSettingsBtn = document.getElementById("btn-more-settings");
@@ -52,6 +62,9 @@ const ctxResetNameBtn = document.getElementById("ctx-reset-name");
 const ctxCloseBtn = document.getElementById("ctx-close");
 const ctxSepEl = contextMenuEl.querySelector(".context-menu-sep");
 const termContextMenuEl = document.getElementById("term-context-menu");
+const termCtxOpenLinkBtn = document.getElementById("term-ctx-open-link");
+const termCtxCopyLinkBtn = document.getElementById("term-ctx-copy-link");
+const termCtxLinkSepEl = document.getElementById("term-ctx-link-sep");
 const termCtxCopyBtn = document.getElementById("term-ctx-copy");
 const termCtxPasteBtn = document.getElementById("term-ctx-paste");
 const termCtxSelectAllBtn = document.getElementById("term-ctx-select-all");
@@ -73,6 +86,7 @@ let settingsTab = null;
 let settingsPageRefs = null;
 let contextMenuTab = null;
 let termContextTab = null;
+let termContextLinkUrl = null;
 let toastTimer = 0;
 let fontSize = 14;
 let currentUiTheme = "dark";
@@ -80,6 +94,11 @@ let currentPaletteId = "default";
 let currentTabLayout = "horizontal";
 let localBackground = null;
 const systemLightQuery = window.matchMedia("(prefers-color-scheme: light)");
+const mobileViewportQuery = window.matchMedia("(max-width: 768px)");
+const coarsePointerQuery = window.matchMedia("(pointer: coarse)");
+let mobileKeybarEnabled = false;
+let stickyCtrl = false;
+let stickyAlt = false;
 
 async function fetchDisplaySettings() {
   const res = await fetch("/api/settings", { cache: "no-store" });
@@ -385,6 +404,7 @@ function setTabLayout(layout, { persist = true, persistServer = true, refit = tr
     const isSelected = btn.dataset.layoutOption === normalized;
     btn.setAttribute("aria-checked", isSelected ? "true" : "false");
   }
+  syncDrawerBackdrop();
   syncSettingsPageState();
 
   if (persist) {
@@ -408,11 +428,20 @@ function setTabLayout(layout, { persist = true, persistServer = true, refit = tr
   }
 }
 
+function syncDrawerBackdrop() {
+  const showBackdrop =
+    mobileViewportQuery.matches &&
+    currentTabLayout === "vertical" &&
+    appEl.dataset.tabsCollapsed !== "true";
+  drawerBackdropEl.hidden = !showBackdrop;
+}
+
 function setTabsCollapsed(collapsed, { persist = true, refit = true } = {}) {
   const isCollapsed = Boolean(collapsed);
   appEl.dataset.tabsCollapsed = isCollapsed ? "true" : "false";
   toggleTabsBtn.setAttribute("aria-pressed", isCollapsed ? "false" : "true");
   toggleTabsBtn.title = isCollapsed ? "Show tabs" : "Hide tabs";
+  syncDrawerBackdrop();
 
   if (persist) {
     try {
@@ -474,9 +503,175 @@ function loadSavedLayout() {
   } catch {
     // Ignore storage errors.
   }
+  if (mobileViewportQuery.matches && saved === "vertical") {
+    collapsed = true;
+  }
   setSidebarWidth(savedWidth, { persist: false, refit: false });
   setTabLayout(saved, { persist: false, persistServer: false, refit: false });
   setTabsCollapsed(collapsed, { persist: false, refit: false });
+}
+
+function updateStickyModButtons() {
+  for (const btn of mobileKeybarEl.querySelectorAll("[data-mkey-mod]")) {
+    const mod = btn.dataset.mkeyMod;
+    const active = mod === "ctrl" ? stickyCtrl : mod === "alt" ? stickyAlt : false;
+    btn.setAttribute("aria-pressed", active ? "true" : "false");
+  }
+}
+
+function clearStickyModifiers() {
+  if (!stickyCtrl && !stickyAlt) return;
+  stickyCtrl = false;
+  stickyAlt = false;
+  updateStickyModButtons();
+}
+
+function applyCtrlToChar(ch) {
+  const code = ch.charCodeAt(0);
+  if (code >= 97 && code <= 122) return String.fromCharCode(code - 96); // a-z
+  if (code >= 65 && code <= 90) return String.fromCharCode(code - 64); // A-Z
+  if (ch === "@" || ch === " ") return "\x00";
+  if (ch === "[") return "\x1b";
+  if (ch === "\\") return "\x1c";
+  if (ch === "]") return "\x1d";
+  if (ch === "^") return "\x1e";
+  if (ch === "_") return "\x1f";
+  if (ch === "?") return "\x7f";
+  return ch;
+}
+
+function applyStickyModifiers(data) {
+  if ((!stickyCtrl && !stickyAlt) || !data) return data;
+  let out = data;
+  if (stickyCtrl && out.length === 1) {
+    out = applyCtrlToChar(out);
+  }
+  if (stickyAlt) {
+    out = `\x1b${out}`;
+  }
+  clearStickyModifiers();
+  return out;
+}
+
+function syncMobileKeybarVisibility() {
+  const isTerminalActive = activeTab?.kind === "terminal";
+  const shouldShow = mobileKeybarEnabled && isTerminalActive;
+  mobileKeybarEl.hidden = !shouldShow;
+  toggleKeybarBtn.setAttribute("aria-pressed", mobileKeybarEnabled ? "true" : "false");
+  if (!shouldShow) {
+    clearStickyModifiers();
+  }
+}
+
+function setMobileKeybarEnabled(enabled, { persist = true, refit = true } = {}) {
+  mobileKeybarEnabled = Boolean(enabled);
+  syncMobileKeybarVisibility();
+
+  if (persist) {
+    try {
+      localStorage.setItem(STORAGE_KEYBAR_KEY, mobileKeybarEnabled ? "1" : "0");
+    } catch {
+      // Ignore storage errors.
+    }
+  }
+
+  if (refit && activeTab?.term) {
+    requestAnimationFrame(() => {
+      if (!activeTab?.term) return;
+      updateTopbarForActive();
+      schedulePtyResize(activeTab, 120);
+      activeTab.term.focus();
+    });
+  }
+}
+
+function loadSavedMobileKeybar() {
+  let saved = null;
+  try {
+    saved = localStorage.getItem(STORAGE_KEYBAR_KEY);
+  } catch {
+    // Ignore storage errors.
+  }
+  const initial =
+    saved === "1"
+      ? true
+      : saved === "0"
+        ? false
+        : coarsePointerQuery.matches || mobileViewportQuery.matches;
+  setMobileKeybarEnabled(initial, { persist: false, refit: false });
+}
+
+const MOBILE_KEY_SEQUENCES = {
+  esc: "\x1b",
+  tab: "\t",
+  "ctrl-c": "\x03",
+  left: "\x1b[D",
+  down: "\x1b[B",
+  up: "\x1b[A",
+  right: "\x1b[C",
+  home: "\x1b[H",
+  end: "\x1b[F",
+  pgup: "\x1b[5~",
+  pgdn: "\x1b[6~",
+  pipe: "|",
+  slash: "/",
+  tilde: "~",
+  dash: "-",
+};
+
+async function handleMobileKey(key) {
+  if (!activeTab || activeTab.closed || activeTab.kind !== "terminal") return;
+
+  if (key === "paste") {
+    clearStickyModifiers();
+    if (navigator.clipboard?.readText) {
+      try {
+        const text = await navigator.clipboard.readText();
+        pasteTextToTab(activeTab, text);
+        activeTab.term?.focus();
+        return;
+      } catch {
+        // Clipboard read denied or unavailable.
+      }
+    }
+    showToast("Long-press inside terminal to paste");
+    activeTab.term?.focus();
+    return;
+  }
+
+  const seq = MOBILE_KEY_SEQUENCES[key];
+  if (!seq) return;
+  const payload = key === "ctrl-c" ? (clearStickyModifiers(), seq) : applyStickyModifiers(seq);
+  sendJson(activeTab, { type: "input", data: payload });
+  activeTab.term?.focus();
+}
+
+function setupMobileViewportSync() {
+  const vv = window.visualViewport;
+  if (!vv) return;
+
+  let rafId = 0;
+  const syncHeight = () => {
+    rafId = 0;
+    const height = Math.round(vv.height);
+    if (height > 0) {
+      document.documentElement.style.setProperty("--app-height", `${height}px`);
+    }
+    if (mobileViewportQuery.matches && window.scrollY !== 0) {
+      window.scrollTo(0, 0);
+    }
+    if (activeTab?.term) {
+      schedulePtyResize(activeTab, 120);
+    }
+  };
+
+  const scheduleSync = () => {
+    if (!rafId) rafId = requestAnimationFrame(syncHeight);
+  };
+
+  vv.addEventListener("resize", scheduleSync);
+  vv.addEventListener("scroll", scheduleSync);
+  syncHeight();
 }
 
 function setSettingsOpen(open) {
@@ -567,13 +762,50 @@ function setShellTitle(tab, title) {
   renderTabTitle(tab);
 }
 
-function showToast(message) {
+function showToast(message, durationMs = 2400) {
+  toastEl.classList.remove("toast-interactive");
   toastEl.textContent = message;
   toastEl.hidden = false;
   clearTimeout(toastTimer);
   toastTimer = setTimeout(() => {
     toastEl.hidden = true;
-  }, 2400);
+  }, durationMs);
+}
+
+function showClipboardFallbackToast(text) {
+  toastEl.classList.add("toast-interactive");
+  toastEl.replaceChildren();
+
+  const label = document.createElement("span");
+  label.textContent = "Clipboard ready";
+
+  const btn = document.createElement("button");
+  btn.type = "button";
+  btn.className = "btn btn-primary toast-action";
+  btn.textContent = "Copy";
+  btn.addEventListener("click", async () => {
+    const ok = await copyText(text);
+    showToast(ok ? "Copied to clipboard" : "Copy blocked by browser");
+    activeTab?.term?.focus();
+  });
+
+  toastEl.append(label, btn);
+  toastEl.hidden = false;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => {
+    toastEl.classList.remove("toast-interactive");
+    toastEl.hidden = true;
+  }, 8000);
+}
+
+async function handleRemoteClipboardWrite(text) {
+  if (!text) return;
+  const ok = await copyText(text);
+  if (ok) {
+    showToast("Copied to clipboard", 1800);
+  } else {
+    showClipboardFallbackToast(text);
+  }
 }
 
 async function copyText(text) {
@@ -586,6 +818,7 @@ async function copyText(text) {
       // Fall through to execCommand fallback (e.g. non-HTTPS LAN origins).
     }
   }
+  const prevActive = document.activeElement;
   const helper = document.createElement("textarea");
   helper.value = text;
   helper.setAttribute("readonly", "");
@@ -601,6 +834,9 @@ async function copyText(text) {
     ok = false;
   }
   helper.remove();
+  if (prevActive instanceof HTMLElement && document.contains(prevActive)) {
+    prevActive.focus({ preventScroll: true });
+  }
   return ok;
 }
 
@@ -612,11 +848,20 @@ function getTabSelectionText(tab) {
   return sel ? sel.toString() : "";
 }
 
+function formatPastePayload(tab, text) {
+  const bracketed = Boolean(tab.term?.bridge?.bracketedPaste?.());
+  if (bracketed) {
+    // Strip ESC bytes so clipboard text cannot break out of bracketed paste mode,
+    // and normalize CRLF/CR to LF so multiline commands stay in a single paste block.
+    const safe = text.replace(/\x1b/g, "").replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+    return `\x1b[200~${safe}\x1b[201~`;
+  }
+  return text.replace(/\r\n/g, "\r").replace(/\n/g, "\r");
+}
+
 function pasteTextToTab(tab, text) {
   if (!tab || tab.closed || !text) return;
-  const normalized = text.replace(/\r\n/g, "\r").replace(/\n/g, "\r");
-  const bracketed = Boolean(tab.term?.bridge?.bracketedPaste?.());
-  const payload = bracketed ? `\x1b[200~${normalized}\x1b[201~` : normalized;
+  const payload = formatPastePayload(tab, text);
   tab.term?.clearSelection();
   sendJson(tab, { type: "input", data: payload });
 }
@@ -629,6 +874,7 @@ function closeContextMenu() {
 function closeTermContextMenu() {
   termContextMenuEl.hidden = true;
   termContextTab = null;
+  termContextLinkUrl = null;
 }
 
 function positionMenu(menuEl, clientX, clientY) {
@@ -651,10 +897,15 @@ function openContextMenu(tab, clientX, clientY) {
   positionMenu(contextMenuEl, clientX, clientY);
 }
 
-function openTermContextMenu(tab, clientX, clientY) {
+function openTermContextMenu(tab, clientX, clientY, linkUrl = null) {
   setSettingsOpen(false);
   closeContextMenu();
   termContextTab = tab;
+  termContextLinkUrl = linkUrl;
+  const hasLink = Boolean(linkUrl);
+  termCtxOpenLinkBtn.hidden = !hasLink;
+  termCtxCopyLinkBtn.hidden = !hasLink;
+  termCtxLinkSepEl.hidden = !hasLink;
   const hasSelection = getTabSelectionText(tab).length > 0;
   termCtxCopyBtn.disabled = !hasSelection;
   positionMenu(termContextMenuEl, clientX, clientY);
@@ -754,6 +1005,10 @@ function connectTab(tab, { resetBeforeReplay = false } = {}) {
       if (msg.type === "exit") {
         tab.exited = true;
         tab.term.write(`\r\n\x1b[90m[Process exited with code ${msg.code ?? 0}]\x1b[0m\r\n`);
+      } else if (msg.type === "clipboard" && typeof msg.text === "string") {
+        if (tab === activeTab) {
+          handleRemoteClipboardWrite(msg.text);
+        }
       } else if (msg.type === "session" && msg.session) {
         tab.sessionId = msg.session.id;
         tab.defaultTitle = msg.session.defaultTitle || tab.defaultTitle;
@@ -811,6 +1066,11 @@ function activateTab(tab) {
     tab.term.focus();
   }
 
+  if (mobileViewportQuery.matches && currentTabLayout === "vertical" && appEl.dataset.tabsCollapsed !== "true") {
+    setTabsCollapsed(true, { persist: false, refit: false });
+  }
+
+  syncMobileKeybarVisibility();
   updateTopbarForActive();
 }
 
@@ -922,10 +1182,16 @@ async function openTabForSession(sessionInfo, { activate = true } = {}) {
 
   tabs.push(tab);
 
+  attachTerminalLinks(paneEl, () => tab.term, { isMac });
+  attachMobileTouchScroll(paneEl, () => tab.term, (data) => {
+    sendJson(tab, { type: "input", data });
+  });
+
   paneEl.addEventListener("contextmenu", (event) => {
     event.preventDefault();
     event.stopPropagation();
-    openTermContextMenu(tab, event.clientX, event.clientY);
+    const hit = hitTestTerminalLink(paneEl, event.target, event.clientX, event.clientY);
+    openTermContextMenu(tab, event.clientX, event.clientY, hit?.url || null);
   });
 
   paneEl.addEventListener(
@@ -986,7 +1252,19 @@ async function openTabForSession(sessionInfo, { activate = true } = {}) {
     autoResize: true,
     scrollbackLines: 5000,
     onData(data) {
-      sendJson(tab, { type: "input", data });
+      let payload = applyStickyModifiers(data);
+      if (payload.startsWith("\x1b[200~") && payload.endsWith("\x1b[201~")) {
+        const inner = payload.slice(6, -6).replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+        payload = `\x1b[200~${inner}\x1b[201~`;
+      } else if (
+        payload.length > 1 &&
+        !payload.startsWith("\x1b") &&
+        /[\r\n]/.test(payload) &&
+        tab.term?.bridge?.bracketedPaste?.()
+      ) {
+        payload = formatPastePayload(tab, payload);
+      }
+      sendJson(tab, { type: "input", data: payload });
     },
     onBinary(bytes) {
       if (tab.ws && tab.ws.readyState === WebSocket.OPEN) {
@@ -1275,6 +1553,49 @@ toggleTabsBtn.addEventListener("click", () => {
   setTabsCollapsed(!currentlyCollapsed);
 });
 
+drawerBackdropEl.addEventListener("click", () => {
+  setTabsCollapsed(true, { persist: false });
+});
+
+mobileViewportQuery.addEventListener("change", () => {
+  syncDrawerBackdrop();
+});
+
+toggleKeybarBtn.addEventListener("click", () => {
+  setMobileKeybarEnabled(!mobileKeybarEnabled);
+});
+
+// Prevent touch-keybar buttons from stealing focus and dismissing the mobile software keyboard.
+mobileKeybarEl.addEventListener("mousedown", (event) => {
+  if (event.target instanceof Element && event.target.closest("button")) {
+    event.preventDefault();
+  }
+});
+
+mobileKeybarEl.addEventListener("click", (event) => {
+  const target = event.target instanceof Element ? event.target.closest("button") : null;
+  if (!target) return;
+
+  const mod = target.dataset.mkeyMod;
+  if (mod === "ctrl") {
+    stickyCtrl = !stickyCtrl;
+    updateStickyModButtons();
+    activeTab?.term?.focus();
+    return;
+  }
+  if (mod === "alt") {
+    stickyAlt = !stickyAlt;
+    updateStickyModButtons();
+    activeTab?.term?.focus();
+    return;
+  }
+
+  const key = target.dataset.mkey;
+  if (key) {
+    handleMobileKey(key);
+  }
+});
+
 let resizeFrame = 0;
 
 sidebarResizerEl.addEventListener("pointerdown", (event) => {
@@ -1387,6 +1708,27 @@ ctxCloseBtn.addEventListener("click", () => {
   const target = contextMenuTab;
   closeContextMenu();
   if (target) closeTab(target);
+});
+
+termCtxOpenLinkBtn.addEventListener("click", () => {
+  const url = termContextLinkUrl;
+  const target = termContextTab;
+  closeTermContextMenu();
+  if (url) {
+    openExternalUrl(url);
+  }
+  target?.term?.focus();
+});
+
+termCtxCopyLinkBtn.addEventListener("click", () => {
+  const url = termContextLinkUrl;
+  const target = termContextTab;
+  closeTermContextMenu();
+  if (url) {
+    copyText(url);
+    showToast("Link copied");
+  }
+  target?.term?.focus();
 });
 
 termCtxCopyBtn.addEventListener("click", () => {
@@ -1540,6 +1882,8 @@ document.addEventListener("keydown", (event) => {
 async function bootstrap() {
   loadCachedDisplaySettings();
   loadSavedLayout();
+  loadSavedMobileKeybar();
+  setupMobileViewportSync();
 
   const [serverSettings, savedBg] = await Promise.all([
     fetchDisplaySettings().catch((err) => {
@@ -1558,6 +1902,9 @@ async function bootstrap() {
     }
     if (serverSettings.tabLayout) {
       setTabLayout(serverSettings.tabLayout, { persist: true, persistServer: false, refit: false });
+      if (mobileViewportQuery.matches && serverSettings.tabLayout === "vertical") {
+        setTabsCollapsed(true, { persist: false, refit: false });
+      }
     }
     if (Number.isFinite(serverSettings.fontSize)) {
       setFontSize(serverSettings.fontSize, { persist: true, persistServer: false, focus: false });
